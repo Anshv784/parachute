@@ -136,3 +136,167 @@ pub struct RetirePerpsV1<'info> {
 
 // ---------------------------------------------------------------- ER: trading
 
+fn live_price(feed: &AccountInfo) -> Result<i64> {
+    let (price, pt) = oracle::er_sol(feed)?;
+    require!(Clock::get()?.unix_timestamp - pt <= MAX_FEED_AGE_SECS, ParaError::StaleFeed);
+    Ok(price)
+}
+
+fn sync_deposits(l: &mut Ledger, bank: &Bank) {
+    if bank.deposited > l.deposits_seen {
+        l.balance += bank.deposited - l.deposits_seen;
+        l.deposits_seen = bank.deposited;
+    }
+}
+
+fn fee_on(size: u64) -> u64 {
+    (size as u128 * PERP_FEE_BPS as u128).div_ceil(BPS as u128) as u64
+}
+
+/// Accounts every trader-signed perp instruction shares. `authority` is the owner or their
+/// session key; `perp_vault` is listed read-only so trades can be looked up by its address.
+macro_rules! trader_accounts {
+    ($name:ident) => {
+        #[derive(Accounts)]
+        pub struct $name<'info> {
+            pub authority: Signer<'info>,
+            /// CHECK: the trader's wallet; `authority` must be it or its session key
+            pub owner: UncheckedAccount<'info>,
+            #[account(seeds = [SESSION_SEED, owner.key().as_ref()], bump = session.bump)]
+            pub session: Option<Account<'info, Session>>,
+            #[account(mut, seeds = [LEDGER_SEED, owner.key().as_ref()], bump = ledger.bump, has_one = owner)]
+            pub ledger: Account<'info, Ledger>,
+            #[account(seeds = [BANK_SEED, owner.key().as_ref()], bump = bank.bump)]
+            pub bank: Account<'info, Bank>,
+            #[account(mut, seeds = [TRADER_SEED, owner.key().as_ref()], bump = trader.bump, has_one = owner)]
+            pub trader: Account<'info, Trader>,
+            #[account(mut, seeds = [PERP_SEED], bump = market.bump)]
+            pub market: Account<'info, PerpMarket>,
+            /// CHECK: base-layer perp vault, read-only (trade lookup)
+            #[account(seeds = [PERP_VAULT_SEED], bump)]
+            pub perp_vault: UncheckedAccount<'info>,
+            /// CHECK: checked in oracle::er_sol
+            pub price_feed: UncheckedAccount<'info>,
+        }
+    };
+}
+trader_accounts!(OpenPerp);
+trader_accounts!(ClosePerp);
+trader_accounts!(Margin);
+trader_accounts!(SetOrders);
+
+fn auth(a: &Signer, owner: &AccountInfo, s: &Option<Account<Session>>) -> Result<()> {
+    crate::instructions::session::authorize(a, owner, s)
+}
+
+/// Open a SOL-PERP position: `collateral` from the Parachute balance at `size` notional.
+/// `limit_price` (1e8) bounds the fill: max for a long, min for a short; 0 for none.
+pub fn handle_open_perp(ctx: Context<OpenPerp>, side: u8, collateral: u64, size: u64, limit_price: i64) -> Result<()> {
+    auth(&ctx.accounts.authority, &ctx.accounts.owner, &ctx.accounts.session)?;
+    require!(side == SIDE_LONG || side == SIDE_SHORT, ParaError::BadParams);
+    require!(collateral >= MIN_COLLATERAL && size >= collateral, ParaError::BadParams);
+    require!(size <= collateral * MAX_LEVERAGE, ParaError::Leverage);
+    let price = live_price(&ctx.accounts.price_feed)?;
+    if limit_price > 0 {
+        require!(if side == SIDE_LONG { price <= limit_price } else { price >= limit_price }, ParaError::Slippage);
+    }
+    let t = &mut ctx.accounts.trader;
+    require!(t.side == SIDE_NONE, ParaError::PositionOpen);
+    let m = &mut ctx.accounts.market;
+    let now = Clock::get()?.unix_timestamp;
+    m.accrue(now);
+    let max_profit = collateral * MAX_PROFIT_MULT;
+    // what the pool can still lose: its capacity minus traders' booked gains and open caps
+    let headroom = m.capacity as i128 - (m.net_pnl.max(0) as i128) - m.reserved_profit as i128;
+    require!(max_profit as i128 <= headroom, ParaError::PerpCapacity);
+
+    let fee = fee_on(size);
+    let l = &mut ctx.accounts.ledger;
+    sync_deposits(l, &ctx.accounts.bank);
+    require!(l.balance >= collateral + fee, ParaError::Insufficient);
+    l.balance -= collateral + fee;
+
+    t.side = side;
+    t.size = size;
+    t.collateral = collateral;
+    t.entry = price;
+    t.max_profit = max_profit;
+    t.opened_at = now;
+    t.entry_idx = m.idx(side);
+    t.tp = 0;
+    t.sl = 0;
+    t.trades += 1;
+    t.realized -= fee as i64;
+
+    if side == SIDE_LONG { m.oi_long += size } else { m.oi_short += size }
+    m.collateral += collateral;
+    m.reserved_profit += max_profit;
+    m.fees += fee;
+    m.net_pnl -= fee as i64;
+    m.volume += size;
+    m.trades += 1;
+    m.last_price = price;
+    emit!(PerpOpened { owner: t.owner, side, size, collateral, entry: price });
+    Ok(())
+}
+
+#[event]
+pub struct PerpOpened {
+    pub owner: Pubkey,
+    pub side: u8,
+    pub size: u64,
+    pub collateral: u64,
+    pub entry: i64,
+}
+
+/// Funding owed by `t` right now (rolls the market's indexes forward first).
+fn owed(t: &Trader, m: &mut PerpMarket) -> Result<i64> {
+    m.accrue(Clock::get()?.unix_timestamp);
+    Ok(t.funding(m.idx(t.side)))
+}
+
+/// Close `bps` of the position (10_000 = all) and book it. Returns what goes back to the
+/// ledger. `funding` is what the whole position owes (from `owed`); the closed share settles
+/// its share of it. A liquidation always closes everything and returns nothing.
+fn close_out(t: &mut Trader, m: &mut PerpMarket, price: i64, funding: i64, liquidated: bool, bps: u64) -> u64 {
+    let bps = if liquidated { BPS } else { bps.clamp(1, BPS) };
+    let part = |x: u64| (x as u128 * bps as u128 / BPS as u128) as u64;
+    let (size, coll, cap) = if bps == BPS { (t.size, t.collateral, t.max_profit) } else { (part(t.size), part(t.collateral), part(t.max_profit)) };
+    let fund = (funding as i128 * bps as i128 / BPS as i128) as i64;
+    let gross = (size as i128 * (price as i128 - t.entry as i128) / t.entry as i128) as i64;
+    let gross = if t.side == SIDE_LONG { gross } else { -gross };
+    let (pnl, fee) = if liquidated { (-(coll as i64), 0) } else { ((gross - fund).min(cap as i64), fee_on(size)) };
+    let back = (coll as i64 + pnl - fee as i64).max(0) as u64;
+    let net = back as i64 - coll as i64;
+    m.funding += fund;
+    m.net_pnl += net;
+    m.fees += fee;
+    if t.side == SIDE_LONG { m.oi_long -= size } else { m.oi_short -= size }
+    m.collateral -= coll;
+    m.reserved_profit -= cap;
+    m.volume += size;
+    m.trades += 1;
+    m.last_price = price;
+    if liquidated {
+        m.liquidations += 1;
+        t.liquidations += 1;
+    }
+    t.funding_paid += fund;
+    t.realized += net;
+    // the funding owed on the part left open is carried by moving its entry index
+    if bps == BPS {
+        t.side = SIDE_NONE;
+        t.size = 0;
+        t.collateral = 0;
+        t.entry = 0;
+        t.max_profit = 0;
+        t.tp = 0;
+        t.sl = 0;
+    } else {
+        t.size -= size;
+        t.collateral -= coll;
+        t.max_profit -= cap;
+    }
+    back
+}
+

@@ -153,3 +153,142 @@ pub fn handle_settle(ctx: Context<Settle>) -> Result<()> {
     Ok(())
 }
 
+#[derive(Accounts)]
+pub struct Settle<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+    #[account(mut, seeds = [WATCH_SEED, &watcher.series_id.to_le_bytes()], bump = watcher.bump)]
+    pub watcher: Account<'info, Watcher>,
+    /// CHECK: base-layer series (action target)
+    #[account(seeds = [SERIES_SEED, &watcher.series_id.to_le_bytes()], bump)]
+    pub series: UncheckedAccount<'info>,
+    /// CHECK: base-layer pool (action target)
+    #[account(seeds = [POOL_SEED], bump)]
+    pub pool: UncheckedAccount<'info>,
+    /// CHECK: magic program
+    #[account(address = MAGIC_PROGRAM_ID)]
+    pub magic_program: UncheckedAccount<'info>,
+    /// CHECK: magic context
+    #[account(mut, address = MAGIC_CONTEXT_ID)]
+    pub magic_context: UncheckedAccount<'info>,
+}
+
+/// If the settle commit never reached Solana, anyone may re-arm it 30 seconds later.
+pub fn handle_rearm_settle(ctx: Context<RearmSettle>) -> Result<()> {
+    let s = read_series(&ctx.accounts.series)?;
+    let w = &mut ctx.accounts.watcher;
+    require!(w.status != ST_LIVE && w.settle_sent == 1 && s.settled == 0, ParaError::BadParams);
+    require!(Clock::get()?.unix_timestamp >= w.ended_at + 30, ParaError::TooEarly);
+    w.settle_sent = 0;
+    Ok(())
+}
+
+fn read_series(ai: &AccountInfo) -> Result<Series> {
+    let data = ai.try_borrow_data()?;
+    Series::try_deserialize(&mut &data[..])
+}
+
+#[derive(Accounts)]
+pub struct RearmSettle<'info> {
+    #[account(mut, seeds = [WATCH_SEED, &watcher.series_id.to_le_bytes()], bump = watcher.bump)]
+    pub watcher: Account<'info, Watcher>,
+    /// CHECK: base-layer series, as the ER sees it
+    #[account(seeds = [SERIES_SEED, &watcher.series_id.to_le_bytes()], bump)]
+    pub series: UncheckedAccount<'info>,
+}
+
+// ---------------------------------------------------------------- the cover desk
+
+fn sync_deposits(l: &mut Ledger, bank: &Bank) {
+    if bank.deposited > l.deposits_seen {
+        l.balance += bank.deposited - l.deposits_seen;
+        l.deposits_seen = bank.deposited;
+    }
+}
+
+/// Buy `cover` USDC of payout on a series, priced live off the 100ms feed.
+pub fn handle_buy_cover(ctx: Context<BuyCover>, cover: u64, max_premium: u64) -> Result<()> {
+    crate::instructions::session::authorize(&ctx.accounts.authority, &ctx.accounts.owner, &ctx.accounts.session)?;
+    require!(cover >= MIN_COVER, ParaError::BadParams);
+    let now = Clock::get()?.unix_timestamp;
+    let (price, pt) = oracle::er_price(&ctx.accounts.price_feed, ctx.accounts.watcher.asset())?;
+    require!(now - pt <= MAX_FEED_AGE_SECS, ParaError::StaleFeed);
+    let w = &mut ctx.accounts.watcher;
+    require!(w.status == ST_LIVE && now < w.expiry - SALES_CLOSE_SECS, ParaError::SalesClosed);
+    // sales stop the instant SOL is at the barrier, before a touch is even confirmed
+    require!(w.below_prints == 0 && price > w.barrier, ParaError::AtBarrier);
+    require!(w.sold_cover + cover <= w.capacity, ParaError::NoCapacity);
+    let fair = math::touch_fair_bps(price, w.barrier, w.vol(), w.expiry - now)?;
+    let q = math::quote_bps(fair, w.margin_bps)?;
+    let premium = math::premium_for(cover, q)?;
+    require!(premium <= max_premium, ParaError::Slippage);
+
+    let l = &mut ctx.accounts.ledger;
+    sync_deposits(l, &ctx.accounts.bank);
+    require!(l.balance >= premium, ParaError::Insufficient);
+    let slot = l.positions.iter().position(|p| p.active == 1 && p.series_id == w.series_id).or_else(|| l.positions.iter().position(|p| p.active == 0)).ok_or(ParaError::SlotsFull)?;
+    let p = &mut l.positions[slot];
+    if p.active == 0 {
+        *p = Position { series_id: w.series_id, cover: 0, premium: 0, bought_at: now, spot_at_buy: price, active: 1 };
+        w.n_policies += 1;
+    }
+    p.cover += cover;
+    p.premium += premium;
+    l.balance -= premium;
+    l.total_premiums += premium;
+    w.sold_cover += cover;
+    w.premiums += premium;
+    emit!(CoverBought { owner: l.owner, series_id: w.series_id, cover, premium, spot: price });
+    Ok(())
+}
+
+#[event]
+pub struct CoverBought {
+    pub owner: Pubkey,
+    pub series_id: u64,
+    pub cover: u64,
+    pub premium: u64,
+    pub spot: i64,
+}
+
+#[derive(Accounts)]
+pub struct BuyCover<'info> {
+    /// The owner, or their session key.
+    pub authority: Signer<'info>,
+    /// CHECK: whose ledger this is; `authority` must be them or their session key
+    pub owner: UncheckedAccount<'info>,
+    #[account(seeds = [SESSION_SEED, owner.key().as_ref()], bump = session.bump)]
+    pub session: Option<Account<'info, Session>>,
+    /// CHECK: the series on Solana, read-only. Listed so its trades can be looked up by address
+    /// (the watcher's address is busy with ten crank runs a second).
+    #[account(seeds = [SERIES_SEED, &watcher.series_id.to_le_bytes()], bump)]
+    pub series: UncheckedAccount<'info>,
+    #[account(mut, seeds = [LEDGER_SEED, owner.key().as_ref()], bump = ledger.bump, has_one = owner)]
+    pub ledger: Account<'info, Ledger>,
+    /// The owner's deposits on Solana, as the ER sees them.
+    #[account(seeds = [BANK_SEED, owner.key().as_ref()], bump = bank.bump)]
+    pub bank: Account<'info, Bank>,
+    #[account(mut, seeds = [WATCH_SEED, &watcher.series_id.to_le_bytes()], bump = watcher.bump)]
+    pub watcher: Account<'info, Watcher>,
+    /// CHECK: checked in oracle::er_sol
+    pub price_feed: UncheckedAccount<'info>,
+}
+
+/// Sell cover back to the pool before expiry at the live bid (fair minus margin). This makes
+/// every position a tradable YES share: take profit as SOL falls, or cut it as SOL rallies.
+pub fn handle_sell_cover(ctx: Context<SellCover>, cover: u64, min_refund: u64) -> Result<()> {
+    crate::instructions::session::authorize(&ctx.accounts.authority, &ctx.accounts.owner, &ctx.accounts.session)?;
+    require!(cover > 0, ParaError::BadParams);
+    let now = Clock::get()?.unix_timestamp;
+    let (price, pt) = oracle::er_price(&ctx.accounts.price_feed, ctx.accounts.watcher.asset())?;
+    require!(now - pt <= MAX_FEED_AGE_SECS, ParaError::StaleFeed);
+    let w = &mut ctx.accounts.watcher;
+    require!(w.status == ST_LIVE && now < w.expiry - SALES_CLOSE_SECS, ParaError::SalesClosed);
+    // at the barrier the outcome is being decided: no trading either way until it resolves
+    require!(w.below_prints == 0 && price > w.barrier, ParaError::AtBarrier);
+    let fair = math::touch_fair_bps(price, w.barrier, w.vol(), w.expiry - now)?;
+    let refund = math::refund_for(cover, math::bid_bps(fair, w.margin_bps))?;
+    require!(refund >= min_refund, ParaError::Slippage);
+    // refunds come only out of premiums this series took in, so the pool's reserve stays whole
+    require!(refund <= w.premiums, ParaError::PoolLiquidity);
+

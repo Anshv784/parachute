@@ -241,3 +241,85 @@ pub struct Trader {
     pub bump: u8,
 }
 
+impl Trader {
+    /// Funding owed since entry at the side's index `idx` (positive: the trader owes it).
+    pub fn funding(&self, idx: i64) -> i64 {
+        if self.side == SIDE_NONE {
+            return 0;
+        }
+        (self.size as i128 * (idx as i128 - self.entry_idx as i128) / FUND_SCALE) as i64
+    }
+    /// Unrealised PnL at `price`, before caps.
+    pub fn pnl(&self, price: i64) -> i64 {
+        if self.side == SIDE_NONE || self.entry <= 0 {
+            return 0;
+        }
+        let d = self.size as i128 * (price as i128 - self.entry as i128) / self.entry as i128;
+        (if self.side == SIDE_LONG { d } else { -d }) as i64
+    }
+    /// Equity (after funding owed) at or below 1% of notional: liquidatable.
+    pub fn underwater(&self, price: i64, funding: i64) -> bool {
+        self.side != SIDE_NONE && (self.collateral as i64 + self.pnl(price) - funding) <= (self.size as u128 * MAINT_BPS as u128 / BPS as u128) as i64
+    }
+}
+
+#[cfg(test)]
+mod perp_tests {
+    use super::*;
+
+    fn t(side: u8, lev: u64) -> Trader {
+        Trader { owner: Pubkey::default(), side, size: 100_000_000 * lev, collateral: 100_000_000, entry: 100_00000000, max_profit: 500_000_000, opened_at: 0, realized: 0, trades: 0, liquidations: 0, entry_idx: 0, funding_paid: 0, tp: 0, sl: 0, armed_until: 0, bump: 0 }
+    }
+
+    #[test]
+    fn pnl_both_sides() {
+        assert_eq!(t(SIDE_LONG, 10).pnl(110_00000000), 100_000_000); // +10% at 10x = +100% of $100
+        assert_eq!(t(SIDE_SHORT, 10).pnl(110_00000000), -100_000_000);
+        assert_eq!(t(SIDE_SHORT, 5).pnl(80_00000000), 100_000_000);
+    }
+
+    #[test]
+    fn liquidation_line() {
+        // 10x long: equity hits 1% of $1000 notional ($10) at -9%
+        assert!(!t(SIDE_LONG, 10).underwater(91_10000000, 0));
+        assert!(t(SIDE_LONG, 10).underwater(91_00000000, 0));
+        // 20x short liquidates on a ~+4% move
+        assert!(t(SIDE_SHORT, 20).underwater(104_00000000, 0));
+        assert!(!t(SIDE_SHORT, 20).underwater(103_90000000, 0));
+        // funding owed counts against equity
+        assert!(t(SIDE_LONG, 10).underwater(91_10000000, 2_000_000));
+    }
+
+    #[test]
+    fn funding_accrues_to_the_crowded_side() {
+        let mut m = PerpMarket { capacity: 0, reserved_profit: 0, oi_long: 3_000, oi_short: 1_000, collateral: 0, net_pnl: 0, fees: 0, volume: 0, trades: 0, liquidations: 0, last_price: 0, long_idx: 0, short_idx: 0, fund_ts: 1, funding: 0, bump: 0 };
+        let (rl, rs) = m.rates();
+        assert_eq!((rl, rs), (60, -40)); // longs pay 0.6bp/h, shorts receive 0.4bp/h
+        m.accrue(1 + 3600);
+        let mut tr = t(SIDE_LONG, 10); // $1,000 notional
+        // one hour at 0.6bp on $1,000 = $0.06
+        assert_eq!(tr.funding(m.long_idx), 60_000);
+        tr.side = SIDE_SHORT;
+        assert_eq!(tr.funding(m.short_idx), -40_000);
+        // balanced book: just the borrow rate
+        m.oi_short = 3_000;
+        assert_eq!(m.rates(), (10, 10));
+    }
+}
+
+/// One-click trading (Solana, read by the ER): `key` may sign trades for `owner` until
+/// `expires_at`. It can buy and sell cover and trade the perp; it can never withdraw.
+#[account]
+#[derive(InitSpace)]
+pub struct Session {
+    pub owner: Pubkey,
+    pub key: Pubkey,
+    pub expires_at: i64,
+    pub bump: u8,
+}
+
+impl Watcher {
+    /// 0 SOL, 1 BTC, 2 ETH (top byte of vol_bps).
+    pub fn asset(&self) -> u8 { (self.vol_bps >> crate::constants::ASSET_SHIFT) as u8 }
+    pub fn vol(&self) -> u32 { self.vol_bps & crate::constants::VOL_MASK }
+}

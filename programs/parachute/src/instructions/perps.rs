@@ -300,3 +300,122 @@ fn close_out(t: &mut Trader, m: &mut PerpMarket, price: i64, funding: i64, liqui
     back
 }
 
+/// Close `bps` of the position (10_000 = all) at the live price. Profit is capped at 5x collateral.
+pub fn handle_close_perp(ctx: Context<ClosePerp>, bps: u16, limit_price: i64) -> Result<()> {
+    auth(&ctx.accounts.authority, &ctx.accounts.owner, &ctx.accounts.session)?;
+    require!(bps > 0 && bps as u64 <= BPS, ParaError::BadParams);
+    let price = live_price(&ctx.accounts.price_feed)?;
+    let t = &mut ctx.accounts.trader;
+    require!(t.side != SIDE_NONE, ParaError::NoPosition);
+    if limit_price > 0 {
+        // closing a long sells: a floor; closing a short buys: a cap
+        require!(if t.side == SIDE_LONG { price >= limit_price } else { price <= limit_price }, ParaError::Slippage);
+    }
+    let funding = owed(t, &mut ctx.accounts.market)?;
+    let liquidated = t.underwater(price, funding);
+    let (side, size) = (t.side, t.size);
+    let back = close_out(t, &mut ctx.accounts.market, price, funding, liquidated, bps as u64);
+    // a partial close must leave a position that is still a valid size
+    require!(t.side == SIDE_NONE || t.collateral >= MIN_COLLATERAL, ParaError::BadParams);
+    let l = &mut ctx.accounts.ledger;
+    sync_deposits(l, &ctx.accounts.bank);
+    l.balance += back;
+    emit!(PerpClosed { owner: l.owner, side, size, exit: price, returned: back, liquidated });
+    Ok(())
+}
+
+#[event]
+pub struct PerpClosed {
+    pub owner: Pubkey,
+    pub side: u8,
+    pub size: u64,
+    pub exit: i64,
+    pub returned: u64,
+    pub liquidated: bool,
+}
+
+/// Add (`add` = true) or remove collateral. Removing keeps leverage within the max and equity
+/// at least twice the maintenance line.
+pub fn handle_margin(ctx: Context<Margin>, add: bool, amount: u64) -> Result<()> {
+    auth(&ctx.accounts.authority, &ctx.accounts.owner, &ctx.accounts.session)?;
+    require!(amount > 0, ParaError::BadParams);
+    let t = &mut ctx.accounts.trader;
+    require!(t.side != SIDE_NONE, ParaError::NoPosition);
+    let l = &mut ctx.accounts.ledger;
+    sync_deposits(l, &ctx.accounts.bank);
+    let m = &mut ctx.accounts.market;
+    if add {
+        require!(l.balance >= amount, ParaError::Insufficient);
+        l.balance -= amount;
+        t.collateral += amount;
+        m.collateral += amount;
+    } else {
+        let price = live_price(&ctx.accounts.price_feed)?;
+        let funding = owed(t, m)?;
+        require!(amount < t.collateral, ParaError::Insufficient);
+        let coll = t.collateral - amount;
+        require!(t.size <= coll * MAX_LEVERAGE, ParaError::Leverage);
+        let equity = coll as i64 + t.pnl(price) - funding;
+        require!(equity > 2 * (t.size as u128 * MAINT_BPS as u128 / BPS as u128) as i64, ParaError::Leverage);
+        t.collateral = coll;
+        m.collateral -= amount;
+        l.balance += amount;
+    }
+    Ok(())
+}
+
+/// Set take-profit / stop-loss trigger prices (1e8; 0 clears). The order crank closes the
+/// position at the first oracle print through either.
+pub fn handle_set_orders(ctx: Context<SetOrders>, tp: i64, sl: i64) -> Result<()> {
+    auth(&ctx.accounts.authority, &ctx.accounts.owner, &ctx.accounts.session)?;
+    let price = live_price(&ctx.accounts.price_feed)?;
+    let t = &mut ctx.accounts.trader;
+    require!(t.side != SIDE_NONE, ParaError::NoPosition);
+    let long = t.side == SIDE_LONG;
+    if tp > 0 {
+        require!(if long { tp > price } else { tp < price }, ParaError::BadTrigger);
+    }
+    if sl > 0 {
+        require!(if long { sl < price } else { sl > price }, ParaError::BadTrigger);
+    }
+    t.tp = tp;
+    t.sl = sl;
+    Ok(())
+}
+
+/// Schedule this trader's order crank in the ER: every 100ms it checks the position against
+/// the oracle and fires take-profit, stop-loss or liquidation. The signer pays for the task.
+pub fn handle_arm_trader<'info>(ctx: Context<'info, ArmTrader<'info>>, task_id: i64) -> Result<()> {
+    crate::instructions::session::authorize(&ctx.accounts.authority, &ctx.accounts.owner, &ctx.accounts.session)?;
+    let now = Clock::get()?.unix_timestamp;
+    let t = &ctx.accounts.trader;
+    require!(t.armed_until < now + 3600, ParaError::BadParams); // already armed
+    let check = Instruction {
+        program_id: crate::ID,
+        accounts: vec![
+            AccountMeta::new(t.key(), false),
+            AccountMeta::new(ctx.accounts.market.key(), false),
+            AccountMeta::new(ctx.accounts.ledger.key(), false),
+            AccountMeta::new_readonly(ER_SOL_FEED, false),
+        ],
+        data: anchor_lang::InstructionData::data(&crate::instruction::CheckOrders {}),
+    };
+    let accs = vec![
+        ctx.accounts.trader.to_account_info(),
+        ctx.accounts.market.to_account_info(),
+        ctx.accounts.ledger.to_account_info(),
+        ctx.accounts.price_feed.to_account_info(),
+        ctx.accounts.magic_program.to_account_info(),
+    ];
+    ScheduleCrankCpi {
+        payer: &ctx.accounts.authority,
+        magic_program: &ctx.accounts.magic_program,
+        instruction_accounts: &accs,
+        args: ScheduleTaskArgs { task_id, execution_interval_millis: ORDER_TICK_MS, iterations: ORDER_CRANK_SECS * 1000 / ORDER_TICK_MS, instructions: vec![check] },
+    }
+    .invoke()
+    .map_err(|_| error!(ParaError::CrankFailed))?;
+    ctx.accounts.trader.armed_until = now + ORDER_CRANK_SECS;
+    Ok(())
+}
+

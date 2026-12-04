@@ -419,3 +419,128 @@ pub fn handle_arm_trader<'info>(ctx: Context<'info, ArmTrader<'info>>, task_id: 
     Ok(())
 }
 
+#[derive(Accounts)]
+pub struct ArmTrader<'info> {
+    #[account(mut)]
+    pub authority: Signer<'info>,
+    /// CHECK: the trader's wallet
+    pub owner: UncheckedAccount<'info>,
+    #[account(seeds = [SESSION_SEED, owner.key().as_ref()], bump = session.bump)]
+    pub session: Option<Account<'info, Session>>,
+    #[account(mut, seeds = [TRADER_SEED, owner.key().as_ref()], bump = trader.bump, has_one = owner)]
+    pub trader: Account<'info, Trader>,
+    #[account(seeds = [LEDGER_SEED, owner.key().as_ref()], bump = ledger.bump, has_one = owner)]
+    pub ledger: Account<'info, Ledger>,
+    #[account(seeds = [PERP_SEED], bump = market.bump)]
+    pub market: Account<'info, PerpMarket>,
+    /// CHECK: ER SOL feed
+    #[account(address = ER_SOL_FEED)]
+    pub price_feed: UncheckedAccount<'info>,
+    /// CHECK: magic program
+    #[account(address = MAGIC_PROGRAM_ID)]
+    pub magic_program: UncheckedAccount<'info>,
+}
+
+/// One order-crank run (anyone may also call it): liquidate an underwater position, or close
+/// it at the oracle price when it crosses its take-profit or stop-loss. Otherwise a no-op.
+pub fn handle_check_orders(ctx: Context<CheckOrders>) -> Result<()> {
+    let t = &mut ctx.accounts.trader;
+    if t.side == SIDE_NONE {
+        return Ok(());
+    }
+    let Ok(price) = live_price(&ctx.accounts.price_feed) else { return Ok(()) };
+    let m = &mut ctx.accounts.market;
+    let funding = owed(t, m)?;
+    let long = t.side == SIDE_LONG;
+    let side = t.side;
+    let size = t.size;
+    if t.underwater(price, funding) {
+        close_out(t, m, price, funding, true, BPS);
+        emit!(PerpClosed { owner: t.owner, side, size, exit: price, returned: 0, liquidated: true });
+        return Ok(());
+    }
+    let tp_hit = t.tp > 0 && if long { price >= t.tp } else { price <= t.tp };
+    let sl_hit = t.sl > 0 && if long { price <= t.sl } else { price >= t.sl };
+    if tp_hit || sl_hit {
+        let back = close_out(t, m, price, funding, false, BPS);
+        let l = &mut ctx.accounts.ledger;
+        l.balance += back;
+        emit!(PerpClosed { owner: l.owner, side, size, exit: price, returned: back, liquidated: false });
+    }
+    Ok(())
+}
+
+#[derive(Accounts)]
+pub struct CheckOrders<'info> {
+    #[account(mut, seeds = [TRADER_SEED, trader.owner.as_ref()], bump = trader.bump)]
+    pub trader: Account<'info, Trader>,
+    #[account(mut, seeds = [PERP_SEED], bump = market.bump)]
+    pub market: Account<'info, PerpMarket>,
+    #[account(mut, seeds = [LEDGER_SEED, trader.owner.as_ref()], bump = ledger.bump)]
+    pub ledger: Account<'info, Ledger>,
+    /// CHECK: checked in oracle::er_sol
+    pub price_feed: UncheckedAccount<'info>,
+}
+
+/// Anyone may liquidate a position whose equity is at or below 1% of notional: the collateral
+/// goes to the pool. The order crank does this every 100ms; this is the manual path.
+pub fn handle_liquidate(ctx: Context<Liquidate>) -> Result<()> {
+    let price = live_price(&ctx.accounts.price_feed)?;
+    let t = &mut ctx.accounts.trader;
+    require!(t.side != SIDE_NONE, ParaError::NoPosition);
+    let funding = owed(t, &mut ctx.accounts.market)?;
+    require!(t.underwater(price, funding), ParaError::Healthy);
+    let (side, size) = (t.side, t.size);
+    close_out(t, &mut ctx.accounts.market, price, funding, true, BPS);
+    emit!(PerpClosed { owner: t.owner, side, size, exit: price, returned: 0, liquidated: true });
+    Ok(())
+}
+
+#[derive(Accounts)]
+pub struct Liquidate<'info> {
+    #[account(mut, seeds = [TRADER_SEED, trader.owner.as_ref()], bump = trader.bump)]
+    pub trader: Account<'info, Trader>,
+    #[account(mut, seeds = [PERP_SEED], bump = market.bump)]
+    pub market: Account<'info, PerpMarket>,
+    /// CHECK: checked in oracle::er_sol
+    pub price_feed: UncheckedAccount<'info>,
+}
+
+/// Commit the book to Solana; a Magic Action books traders' net PnL into the pool. Anyone may
+/// send it (their wallet pays); it is idempotent, so sending it twice is harmless.
+pub fn handle_sync_perps(ctx: Context<SyncPerps>) -> Result<()> {
+    let m_ai = ctx.accounts.market.to_account_info();
+    let payer = ctx.accounts.payer.to_account_info();
+    let action = CallHandler {
+        destination_program: crate::ID,
+        accounts: vec![meta(ctx.accounts.perp_vault.key(), true), meta(m_ai.key(), false), meta(ctx.accounts.pool.key(), true)],
+        args: ActionArgs::new(anchor_lang::InstructionData::data(&crate::instruction::SettlePerps {})),
+        escrow_authority: payer.clone(),
+        compute_units: 200_000,
+    };
+    MagicIntentBundleBuilder::new(payer, ctx.accounts.magic_context.to_account_info(), ctx.accounts.magic_program.to_account_info())
+        .commit(&[m_ai])
+        .add_post_commit_actions([action])
+        .build_and_invoke()?;
+    Ok(())
+}
+
+#[derive(Accounts)]
+pub struct SyncPerps<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+    #[account(mut, seeds = [PERP_SEED], bump = market.bump)]
+    pub market: Account<'info, PerpMarket>,
+    /// CHECK: base-layer perp vault (action target)
+    #[account(seeds = [PERP_VAULT_SEED], bump)]
+    pub perp_vault: UncheckedAccount<'info>,
+    /// CHECK: base-layer pool (action target)
+    #[account(seeds = [POOL_SEED], bump)]
+    pub pool: UncheckedAccount<'info>,
+    /// CHECK: magic program
+    #[account(address = MAGIC_PROGRAM_ID)]
+    pub magic_program: UncheckedAccount<'info>,
+    /// CHECK: magic context
+    #[account(mut, address = MAGIC_CONTEXT_ID)]
+    pub magic_context: UncheckedAccount<'info>,
+}

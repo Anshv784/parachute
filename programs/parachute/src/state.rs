@@ -114,3 +114,130 @@ pub struct Bank {
     pub bump: u8,
 }
 
+#[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy, Default, InitSpace)]
+pub struct Position {
+    pub series_id: u64,
+    pub cover: u64,
+    pub premium: u64,
+    pub bought_at: i64,
+    pub spot_at_buy: i64,
+    pub active: u8,
+}
+
+/// A user's balance and cover, delegated to the ER: buying is instant and gasless.
+#[account]
+#[derive(InitSpace)]
+pub struct Ledger {
+    pub owner: Pubkey,
+    pub deposits_seen: u64,
+    pub balance: u64,
+    pub withdrawn_total: u64,
+    pub total_premiums: u64,
+    pub total_payouts: u64,
+    pub positions: [Position; MAX_POSITIONS],
+    pub bump: u8,
+}
+
+#[account]
+#[derive(InitSpace)]
+pub struct Faucet {
+    pub last: i64,
+    pub bump: u8,
+}
+
+pub const SIDE_NONE: u8 = 0;
+pub const SIDE_LONG: u8 = 1;
+pub const SIDE_SHORT: u8 = 2;
+
+/// The SOL-PERP book (delegated to the ER). The pool is every trader's counterparty, inside a
+/// fixed `capacity` it reserved on Solana: open positions reserve their capped max profit.
+#[account]
+#[derive(InitSpace)]
+pub struct PerpMarket {
+    pub capacity: u64,
+    pub reserved_profit: u64,
+    pub oi_long: u64,
+    pub oi_short: u64,
+    pub collateral: u64,
+    /// Traders' realised PnL net of fees (positive: traders are up, the pool owes it).
+    pub net_pnl: i64,
+    pub fees: u64,
+    pub volume: u64,
+    pub trades: u64,
+    pub liquidations: u64,
+    pub last_price: i64,
+    /// Cumulative funding per unit notional (scale FUND_SCALE), per side.
+    pub long_idx: i64,
+    pub short_idx: i64,
+    pub fund_ts: i64,
+    /// Funding paid by traders, net (negative: the pool paid out).
+    pub funding: i64,
+    pub bump: u8,
+}
+
+impl PerpMarket {
+    /// This hour's funding for each side, in 0.01bp of notional (positive: that side pays).
+    pub fn rates(&self) -> (i64, i64) {
+        let (l, s) = (self.oi_long as i128, self.oi_short as i128);
+        let skew = if l + s == 0 { 0 } else { ((l - s) * SKEW_CBPS_HR as i128 / (l + s)) as i64 };
+        (BORROW_CBPS_HR + skew, BORROW_CBPS_HR - skew)
+    }
+    /// Roll the funding indexes forward to `now` at the current rates.
+    pub fn accrue(&mut self, now: i64) {
+        if self.fund_ts == 0 {
+            self.fund_ts = now;
+        }
+        let dt = (now - self.fund_ts).max(0) as i128;
+        if dt == 0 {
+            return;
+        }
+        let (rl, rs) = self.rates();
+        // cbps = 1e-6 of notional; per second = cbps * 1e-6 / 3600; in index units (1e-12)
+        self.long_idx += (rl as i128 * 1_000_000 * dt / 3600) as i64;
+        self.short_idx += (rs as i128 * 1_000_000 * dt / 3600) as i64;
+        self.fund_ts = now;
+    }
+    pub fn idx(&self, side: u8) -> i64 {
+        if side == SIDE_LONG { self.long_idx } else { self.short_idx }
+    }
+}
+
+/// Solana side of the book: how much of `net_pnl` the pool has already booked.
+#[account]
+#[derive(InitSpace)]
+pub struct PerpVault {
+    pub capacity: u64,
+    pub synced_net: i64,
+    pub syncs: u64,
+    pub synced_at: i64,
+    pub bump: u8,
+}
+
+/// One trader's SOL-PERP position (delegated to the ER). Collateral comes from the ledger.
+#[account]
+#[derive(InitSpace)]
+pub struct Trader {
+    pub owner: Pubkey,
+    pub side: u8,
+    /// Notional, USDC (6 dp).
+    pub size: u64,
+    pub collateral: u64,
+    /// Entry price, 1e8.
+    pub entry: i64,
+    pub max_profit: u64,
+    pub opened_at: i64,
+    pub realized: i64,
+    pub trades: u32,
+    pub liquidations: u32,
+    /// The side's funding index when the position opened.
+    pub entry_idx: i64,
+    /// Funding paid over all positions (negative: received).
+    pub funding_paid: i64,
+    /// Take-profit / stop-loss trigger prices (1e8), 0 = none. Checked by the order crank.
+    pub tp: i64,
+    pub sl: i64,
+    /// Until when the order crank is scheduled.
+    pub armed_until: i64,
+    pub bump: u8,
+}
+

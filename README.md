@@ -130,3 +130,133 @@ sequenceDiagram
 
 ---
 
+## How it uses MagicBlock
+
+Take any one of these out and Parachute stops working.
+
+| Building block | What it does in Parachute |
+|---|---|
+| **Ephemeral Rollup** | The watcher, the cover desk, every ledger and the whole perp book run here. Trades land in ~1–2 s with no fees and no wallet popups. |
+| **Pricing oracle** | MagicBlock's Pyth Lazer feeds for SOL, BTC and ETH, read straight from ER accounts on every tick. |
+| **Crank** | `tick` every 100 ms per market and `check_orders` every 100 ms per trader (TP, SL, liquidation). There is no price server. |
+| **Magic Actions** | `settle_series`, `pay_out` and `settle_perps` run on Solana right after an ER commit. Each checks the action escrow PDA signed, which only the delegation program's executor can do. |
+| **Delegation + commit** | Watchers, ledgers and the perp book are delegated to the ER for trading and committed back to Solana. Pool, vault and settled series stay on L1. |
+| **Session keys** | `open_session` is one wallet signature. A browser key can then trade for up to 7 days, but can **never withdraw**. |
+
+---
+
+## The app
+
+<p align="center">
+  <img src="docs/assets/markets.jpg" alt="Crash markets: YES odds, live chart, latest trades and the buy ticket" width="100%">
+</p>
+
+### Crash markets
+
+Every line shows its odds, live chart, latest trades (read from the series' ER transactions) and how many SOL-PERP longs would liquidate before it. The ticket quotes both sides: buy YES at the pool's ask, or sell it back at the bid any time before the last minute.
+
+### Bag cover
+
+Scan any wallet (read-only) or try a sample bag. Parachute reads each token's beta from a year of prices, works out how much SOL your bag really moves like, and sizes YES so that a touch pays back what the bag would lose there.
+
+<p align="center">
+  <img src="docs/assets/cover.jpg" alt="Bag cover: your bag, your floor, the live watcher" width="49%">
+  <img src="docs/assets/perps.jpg" alt="SOL-PERP with the crash ladder and Pack a parachute" width="49%">
+</p>
+
+### SOL-PERP and *Pack a parachute*
+
+Candles, a liquidation map and a **crash ladder** that puts every crash line next to your liquidation price. Tick **Pack a parachute** and the same transaction buys YES on the line just above your liquidation: if SOL gets there, the market pays back your margin and fee.
+
+### Pool, portfolio and receipts
+
+LPs deposit USDC and earn cover premiums, perp fees and funding. Every resolved market has a public receipt: the verdict, the touch time and price, the low and high seen, how many prints were hashed, and a share card.
+
+<p align="center">
+  <img src="docs/assets/pool.jpg" alt="Pool page" width="49%">
+  <img src="docs/assets/receipt.jpg" alt="Market receipt: touched, YES paid" width="49%">
+</p>
+<p align="center">
+  <img src="docs/assets/phone.jpg" alt="Parachute on a phone" width="32%">
+</p>
+
+| Page | What's there |
+|---|---|
+| Landing (`/`) | A three.js scroll story: real memecoin coins in freefall, the canopy opens, the payout lands |
+| Markets | Crash lines for SOL, BTC and ETH, odds chart, trade feed, buy and sell YES |
+| Perps | SOL-PERP up to 20×, candles, liquidation map, crash ladder, TP/SL, *Pack a parachute* |
+| Bag cover | Wallet scan, beta-sized cover, pick a floor |
+| Portfolio | Cover positions, claims, perp positions, withdraw |
+| Pool | LP deposit, queued exit, capacity and income |
+| Receipts | Every resolved market with its price chain and share card |
+| Docs (`/docs`) | User-facing docs with ⌘K search |
+
+---
+
+## Why it triggers on SOL
+
+Memecoin prices are thin and easy to push around. SOL is deep, and it explains about half of a memecoin's daily moves. Beta was fit on six months of daily closes and tested out of sample on the next six. On SOL's ten worst days:
+
+| Token | β to SOL | Bag alone | Bag + SOL cover |
+|---|---:|---:|---:|
+| FARTCOIN | 1.41 | −153% | −8% |
+| WIF | 1.12 | −117% | −2% |
+| BONK | 1.08 | −122% | −11% |
+| MEW | 1.17 | −108% | +13% |
+
+A $5,000 WIF bag is expected to lose about $1,120 if SOL falls 20%. Buying $1,120 of −20% cover pays exactly that back. The math is in [docs/PRICING.md](docs/PRICING.md).
+
+---
+
+## Verified on devnet
+
+- `scripts/e2e.ts`: a fresh user opens an account, deposits, buys cover in the ER and withdraws USDC to Solana through a Magic Action.
+- `scripts/touchtest.ts`: the crash path end to end: buy, touch (or expiry), claim, settle on Solana.
+- `scripts/perps.ts e2e`: long, close, short, YES buy and sell-back, then sync to Solana.
+- `scripts/session-test.ts`: one-click trading, the order crank firing a take-profit on its own, and a session key's withdraw being refused.
+- `scripts/ui-flow.mjs` and `ui-trade.mjs`: Playwright runs through the browser flows.
+- `cargo test -p parachute`: 8 unit tests on the one-touch pricing math, perp PnL on both sides, the liquidation line and funding (all pass).
+- `npm run build`: type-checks and builds the app.
+
+## Repository
+
+```
+programs/parachute/      Anchor program (ER-enabled)
+  src/lib.rs             instruction list
+  src/constants.rs       every protocol parameter
+  src/state.rs           account layouts
+  src/math.rs            one-touch pricing
+  src/oracle.rs          Lazer + Pyth Core reads
+  src/instructions/      admin · lp · user · er · perps · session · actions
+app/                     Vite + React: landing (/), product (/app), docs (/docs)
+  src/chain/             transaction builders and account decoders
+  src/product/           markets, perps, bag cover, portfolio, pool, receipts
+  src/landing/           the three.js scroll story
+  src/docs/              the in-app docs site
+api/                     Vercel functions: the crash Blink and the devnet faucet
+scripts/                 deploy, setup, series, perps, keeper, e2e and UI tests
+docs/                    architecture, pricing, operations, README images
+```
+
+## Run it
+
+The app talks to the live devnet deployment out of the box, so you only need Node 20+:
+
+```bash
+npm install
+npm run dev        # http://localhost:5173  ·  /  landing  ·  /app  product  ·  /docs  docs
+```
+
+Guest wallets get test USDC from the built-in faucet. To point at your own RPC or program, copy `app/.env.example` to `app/.env`. To work on the program, see [docs/OPERATIONS.md](docs/OPERATIONS.md).
+
+## Documentation
+
+| Doc | What's inside |
+|---|---|
+| [Architecture](docs/ARCHITECTURE.md) | Accounts, the watcher, touch rules, perps, sessions, Magic Actions, instruction map |
+| [Pricing & risk](docs/PRICING.md) | One-touch pricing, quotes, funding, pool solvency, beta research |
+| [Operations](docs/OPERATIONS.md) | Environment, deploying, opening series, the keeper, tests, troubleshooting |
+
+## License
+
+[MIT](LICENSE)

@@ -1,0 +1,9 @@
+node_modules
+dist
+target
+.env*
+!.env.example
+scripts/.tmp
+video/out
+video/*.mp4
+video/

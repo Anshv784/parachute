@@ -109,3 +109,67 @@ pub fn handle_pay_out<'info>(ctx: Context<'info, PayOut<'info>>) -> Result<()> {
     )
 }
 
+#[derive(Accounts)]
+pub struct PayOut<'info> {
+    #[account(mut, seeds = [BANK_SEED, bank.owner.as_ref()], bump = bank.bump)]
+    pub bank: Account<'info, Bank>,
+    /// CHECK: the committed ledger; read raw
+    #[account(seeds = [LEDGER_SEED, bank.owner.as_ref()], bump)]
+    pub ledger: UncheckedAccount<'info>,
+    #[account(seeds = [POOL_SEED], bump = pool.bump)]
+    pub pool: Account<'info, Pool>,
+    #[account(mut, address = pool.vault)]
+    pub vault: Account<'info, TokenAccount>,
+    #[account(mut, associated_token::mint = pool.mint, associated_token::authority = bank.owner)]
+    pub user_ata: Account<'info, TokenAccount>,
+    pub token_program: Program<'info, Token>,
+    /// CHECK: escrow authority / escrow appended by the executor (verified in the handler)
+    pub escrow_auth: UncheckedAccount<'info>,
+    /// CHECK: see above
+    pub escrow: UncheckedAccount<'info>,
+}
+
+/// After `sync_perps` commits the book: move the change in traders' net PnL between the pool
+/// and the perp reserve. Traders' gains come out of the reserved capacity; their losses and the
+/// fees go to the pool's free liquidity. Applies only the delta since the last sync.
+pub fn handle_settle_perps<'info>(ctx: Context<'info, SettlePerps<'info>>) -> Result<()> {
+    escrow_signed(None, [ctx.accounts.escrow_auth.as_ref(), ctx.accounts.escrow.as_ref()], ctx.remaining_accounts)?;
+    let m: PerpMarket = read_committed(&ctx.accounts.market)?;
+    let v = &mut ctx.accounts.perp_vault;
+    let (old, new) = (v.synced_net, m.net_pnl);
+    if old == new {
+        return Ok(());
+    }
+    let used = |x: i64| x.max(0) as i128; // paid to traders, out of the reserve
+    let gain = |x: i64| (-x).max(0) as i128; // won by the pool
+    let p = &mut ctx.accounts.pool;
+    let reserved = p.reserved as i128 - (used(new) - used(old));
+    let free = p.free as i128 + (gain(new) - gain(old));
+    require!(reserved >= 0 && free >= 0, ParaError::Overflow);
+    p.reserved = reserved as u64;
+    p.free = free as u64;
+    if new > old {
+        p.payouts += (new - old) as u64;
+    } else {
+        p.premiums_earned += (old - new) as u64;
+    }
+    v.synced_net = new;
+    v.syncs += 1;
+    v.synced_at = Clock::get()?.unix_timestamp;
+    Ok(())
+}
+
+#[derive(Accounts)]
+pub struct SettlePerps<'info> {
+    #[account(mut, seeds = [PERP_VAULT_SEED], bump = perp_vault.bump)]
+    pub perp_vault: Account<'info, PerpVault>,
+    /// CHECK: the committed perp market (owned by the delegation program); read raw
+    #[account(seeds = [PERP_SEED], bump)]
+    pub market: UncheckedAccount<'info>,
+    #[account(mut, seeds = [POOL_SEED], bump = pool.bump)]
+    pub pool: Account<'info, Pool>,
+    /// CHECK: the action's escrow authority (any wallet)
+    pub escrow_auth: UncheckedAccount<'info>,
+    /// CHECK: its escrow PDA, signed by the delegation program
+    pub escrow: UncheckedAccount<'info>,
+}

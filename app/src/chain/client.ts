@@ -192,3 +192,227 @@ export function liqPrice(side: number, entry: number, size: number, collateral: 
 /** SOL/USD from a PriceUpdateV2-layout account: price @73 (1e-8), publish time @93. */
 export const decodeFeed = (d: Buffer) => ({ price: Number(d.readBigInt64LE(73)) / 1e8, publishTime: Number(d.readBigInt64LE(93)) });
 
+// ------------------------------------------------------------------ wallet abstraction
+
+export interface WalletLike {
+  publicKey: PublicKey;
+  signTransaction<T extends Transaction | VersionedTransaction>(tx: T): Promise<T>;
+  signMessage(msg: Uint8Array): Promise<Uint8Array>;
+  signAllTransactions?<T extends Transaction | VersionedTransaction>(txs: T[]): Promise<T[]>;
+}
+
+export const keypairWallet = (kp: Keypair): WalletLike => ({
+  publicKey: kp.publicKey,
+  async signTransaction(tx) {
+    if (tx instanceof VersionedTransaction) tx.sign([kp]);
+    else tx.partialSign(kp);
+    return tx;
+  },
+  async signMessage(m) {
+    return nacl.sign.detached(m, kp.secretKey);
+  },
+  async signAllTransactions(txs) {
+    for (const tx of txs) {
+      if (tx instanceof VersionedTransaction) tx.sign([kp]);
+      else tx.partialSign(kp);
+    }
+    return txs;
+  },
+});
+
+export class TxError extends Error {
+  constructor(public sig: string, public err: unknown, public where: "base" | "er", public logs: string[] = []) {
+    super(`${where} transaction failed: ${explain(err, logs)}`);
+  }
+}
+
+const ERRORS: Record<number, string> = Object.fromEntries(((idl as any).errors ?? []).map((e: any) => [e.code, e.msg]));
+export function explain(err: unknown, logs: string[] = []): string {
+  const s = JSON.stringify(err ?? "");
+  const m = s.match(/"Custom":(\d+)/);
+  if (m && ERRORS[+m[1]]) return ERRORS[+m[1]];
+  const l = logs.find((x) => x.includes("Error Message:"));
+  if (l) return l.split("Error Message:")[1].trim();
+  return s.slice(0, 160);
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+// ------------------------------------------------------------------ client
+
+export interface Trade { sig: string; time: number; name: string; data: any }
+const tradeCache = new Map<string, any[]>();
+
+export class ParachuteClient {
+  readonly base = new Connection(BASE_RPC, "confirmed");
+  readonly er = new Connection(ER_RPC, { commitment: "confirmed", wsEndpoint: ER_WS });
+
+  /** One-click trading: when set, rollup trades are signed by this key instead of the wallet. */
+  session: Keypair | null = null;
+
+  constructor(public wallet: WalletLike) {}
+
+  get me() {
+    return this.wallet.publicKey;
+  }
+  /** Who signs trades: the session key if one is active, else the wallet. */
+  private get auth() {
+    return { authority: this.session?.publicKey ?? this.me, owner: this.me, session: this.session ? sessionPda(this.me) : undefined };
+  }
+
+  // ---------------------------------------------------------------- sending
+
+  private async confirm(conn: Connection, sig: string, raw: Buffer | Uint8Array, lastValid: number, where: "base" | "er") {
+    const start = Date.now();
+    while (Date.now() - start < 90_000) {
+      const st = (await conn.getSignatureStatuses([sig])).value[0];
+      if (st?.err) {
+        const tx = await conn.getTransaction(sig, { maxSupportedTransactionVersion: 0, commitment: "confirmed" }).catch(() => null);
+        throw new TxError(sig, st.err, where, tx?.meta?.logMessages ?? []);
+      }
+      if (st && (st.confirmationStatus === "confirmed" || st.confirmationStatus === "finalized")) return sig;
+      if (where === "base") {
+        if ((await conn.getBlockHeight("confirmed")) > lastValid) break;
+        await conn.sendRawTransaction(raw, { skipPreflight: true, maxRetries: 0 }).catch(() => {});
+        await sleep(1500);
+      } else await sleep(120);
+    }
+    throw new Error(`transaction expired (${sig})`);
+  }
+
+  private async send(conn: Connection, where: "base" | "er", ixs: TransactionInstruction[], extra: Keypair[] = [], as: Keypair | null = null) {
+    const { blockhash, lastValidBlockHeight } = await conn.getLatestBlockhash("confirmed");
+    const tx = new Transaction().add(...ixs);
+    tx.feePayer = as?.publicKey ?? this.me;
+    tx.recentBlockhash = blockhash;
+    if (extra.length) tx.partialSign(...extra);
+    let signed: Transaction;
+    if (as) {
+      tx.sign(as);
+      signed = tx;
+    } else signed = await this.wallet.signTransaction(tx);
+    const raw = signed.serialize();
+    const sig = await conn.sendRawTransaction(raw, { skipPreflight: true, maxRetries: 0 });
+    return this.confirm(conn, sig, raw, lastValidBlockHeight, where);
+  }
+
+  sendBase(ixs: TransactionInstruction[], extra: Keypair[] = []) {
+    return this.send(this.base, "base", ixs, extra);
+  }
+
+  /** Rollup transaction. Signed by the session key when one is active (no wallet popup). */
+  sendEr(ixs: TransactionInstruction[]) {
+    return this.send(this.er, "er", ixs, [], this.session);
+  }
+  /** Rollup transaction the wallet itself must sign (withdrawals). */
+  sendErWallet(ixs: TransactionInstruction[]) {
+    return this.send(this.er, "er", ixs);
+  }
+  /** Name `key` as this wallet's session key for `secs`, and give it a little SOL for crank fees. */
+  openSessionIxs(key: PublicKey, secs = 24 * 3600) {
+    return [ix("open_session", { key, duration_secs: bn(secs) }, { owner: this.me, session: sessionPda(this.me) }), SystemProgram.transfer({ fromPubkey: this.me, toPubkey: key, lamports: 3_000_000 })];
+  }
+  revokeSessionIx() {
+    return ix("revoke_session", {}, { owner: this.me, session: sessionPda(this.me) });
+  }
+  async sessionInfo(owner = this.me) {
+    return this.read(this.base, sessionPda(owner), (d) => {
+      const x = dec("Session", d);
+      return { key: x.key as PublicKey, expiresAt: Number(x.expires_at) };
+    });
+  }
+
+  // ---------------------------------------------------------------- reads
+
+  private async read<T>(conn: Connection, key: PublicKey, decode: (d: Buffer) => T): Promise<T | null> {
+    const ai = await conn.getAccountInfo(key, "confirmed");
+    if (!ai || ai.data.length < 8) return null;
+    try {
+      return decode(ai.data as Buffer);
+    } catch {
+      return null;
+    }
+  }
+
+  pool() {
+    return this.read(this.base, poolPda(), decodePool);
+  }
+  series(id: bigint | number) {
+    return this.read(this.base, seriesPda(id), decodeSeries);
+  }
+  /** Live watcher state from the ER (falls back to the last committed copy on Solana). */
+  async watcher(id: bigint | number) {
+    return (await this.read(this.er, watcherPda(id), decodeWatcher)) ?? (await this.read(this.base, watcherPda(id), decodeWatcher));
+  }
+  async ledger(owner = this.me) {
+    return (await this.read(this.er, ledgerPda(owner), decodeLedger)) ?? (await this.read(this.base, ledgerPda(owner), decodeLedger));
+  }
+  bank(owner = this.me) {
+    return this.read(this.base, bankPda(owner), decodeBank);
+  }
+  lp(owner = this.me) {
+    return this.read(this.base, lpPda(owner), decodeLp);
+  }
+  async perpMarket() {
+    return (await this.read(this.er, perpPda(), decodePerpMarket)) ?? (await this.read(this.base, perpPda(), decodePerpMarket));
+  }
+  perpVault() {
+    return this.read(this.base, perpVaultPda(), decodePerpVault);
+  }
+  async trader(owner = this.me) {
+    return (await this.read(this.er, traderPda(owner), decodeTrader)) ?? (await this.read(this.base, traderPda(owner), decodeTrader));
+  }
+  /** Every trader account in the ER (for the liquidation keeper and the book view). */
+  async allTraders(): Promise<{ key: PublicKey; t: Trader }[]> {
+    const size = 8 + 32 + 1 + 8 * 6 + 4 * 2 + 8 * 5 + 1;
+    const accs = await this.er.getProgramAccounts(PROGRAM_ID, { filters: [{ dataSize: size }, { memcmp: (coder.accounts as any).memcmp("Trader") }] });
+    return accs.map((a) => ({ key: a.pubkey, t: decodeTrader(a.account.data as Buffer) }));
+  }
+  /** Recent trades touching `addr` in the ER (a series for YES trades, the perp vault for perps). */
+  async recentTrades(addr: PublicKey, limit = 8): Promise<Trade[]> {
+    const sigs = await this.er.getSignaturesForAddress(addr, { limit });
+    const out: Trade[] = [];
+    await Promise.all(
+      sigs.filter((x) => !x.err).map(async (x) => {
+        let evs = tradeCache.get(x.signature);
+        if (!evs) {
+          const tx = await this.er.getTransaction(x.signature, { maxSupportedTransactionVersion: 0, commitment: "confirmed" }).catch(() => null);
+          if (!tx) return;
+          evs = (tx.meta?.logMessages ?? []).filter((l) => l.startsWith("Program data: ")).map((l) => coder.events.decode(l.slice(14))).filter(Boolean) as any[];
+          tradeCache.set(x.signature, evs);
+        }
+        for (const e of evs) out.push({ sig: x.signature, time: x.blockTime ?? 0, name: e.name, data: e.data });
+      }),
+    );
+    return out.sort((a, b) => b.time - a.time);
+  }
+  erFeed(asset = 0) {
+    return this.read(this.er, ASSETS[asset].erFeed, decodeFeed);
+  }
+  async usdc(owner = this.me): Promise<bigint> {
+    const b = await this.base.getTokenAccountBalance(ata(owner)).catch(() => null);
+    return b ? BigInt(b.value.amount) : 0n;
+  }
+  /** Is this account delegated (owned by the delegation program on Solana)? */
+  async isDelegated(key: PublicKey) {
+    const ai = await this.base.getAccountInfo(key);
+    return !!ai && ai.owner.equals(DELEGATION_PROGRAM);
+  }
+  async allSeries(): Promise<Series[]> {
+    const p = await this.pool();
+    if (!p) return [];
+    const n = Number(p.seriesCount);
+    const keys = Array.from({ length: n }, (_, i) => seriesPda(i));
+    const out: Series[] = [];
+    for (let i = 0; i < keys.length; i += 100) {
+      const infos = await this.base.getMultipleAccountsInfo(keys.slice(i, i + 100));
+      infos.forEach((ai) => ai && out.push(decodeSeries(ai.data as Buffer)));
+    }
+    return out;
+  }
+  async watchers(ids: (bigint | number)[]): Promise<(Watcher | null)[]> {
+    if (!ids.length) return [];
+    const infos = await this.er.getMultipleAccountsInfo(ids.map((i) => watcherPda(i)));
+    return infos.map((ai) => (ai ? decodeWatcher(ai.data as Buffer) : null));
+  }
+

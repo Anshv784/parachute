@@ -416,3 +416,131 @@ export class ParachuteClient {
     return infos.map((ai) => (ai ? decodeWatcher(ai.data as Buffer) : null));
   }
 
+  // ---------------------------------------------------------------- user flows
+
+  faucetIx() {
+    return ix("faucet", {}, { user: this.me, mint: USDC_MINT, ata: ata(this.me), faucet: faucetPda(this.me) });
+  }
+
+  /** Open the account: bank + ledger on Solana, the ledger's action escrow funded, then delegated. */
+  openAccountIxs() {
+    const ledger = ledgerPda(this.me);
+    return [
+      ix("open_account", {}, { owner: this.me, bank: bankPda(this.me), ledger, user_ata: ata(this.me) }),
+      ...this.escrowTopUpIxs(),
+      ix("delegate_ledger", {}, { owner: this.me, ...delegAccs("ledger", ledger) }),
+    ];
+  }
+
+  /** Fund this wallet's Magic Action escrow (pays the Solana fee of actions it schedules). */
+  escrowTopUpIxs(lamports = ESCROW_LAMPORTS) {
+    return [createTopUpEscrowInstruction(escrowOf(this.me), this.me, this.me, lamports, 255)];
+  }
+  async escrowBalance() {
+    return this.base.getBalance(escrowOf(this.me));
+  }
+
+  depositIx(amount: bigint) {
+    return ix("deposit", { amount: bn(amount) }, { owner: this.me, bank: bankPda(this.me), user_ata: ata(this.me) });
+  }
+
+  buyIx(seriesId: bigint | number, cover: bigint, maxPremium: bigint) {
+    return ix("buy_cover", { cover: bn(cover), max_premium: bn(maxPremium) }, { ...this.auth, series: seriesPda(seriesId), ledger: ledgerPda(this.me), bank: bankPda(this.me), watcher: watcherPda(seriesId), price_feed: ASSETS[assetOf(seriesId)].erFeed });
+  }
+
+  sellIx(seriesId: bigint | number, cover: bigint, minRefund: bigint) {
+    return ix("sell_cover", { cover: bn(cover), min_refund: bn(minRefund) }, { ...this.auth, series: seriesPda(seriesId), ledger: ledgerPda(this.me), bank: bankPda(this.me), watcher: watcherPda(seriesId), price_feed: ASSETS[assetOf(seriesId)].erFeed });
+  }
+
+  // SOL-PERP
+  openTraderIxs() {
+    const trader = traderPda(this.me);
+    return [ix("open_trader", {}, { owner: this.me, trader }), ix("delegate_trader", {}, { owner: this.me, ...delegAccs("trader", trader) })];
+  }
+  openPerpIx(side: number, collateral: bigint, size: bigint, limitPrice = 0n) {
+    return ix("open_perp", { side, collateral: bn(collateral), size: bn(size), limit_price: bn(limitPrice) }, this.perpAccs());
+  }
+  closePerpIx(limitPrice = 0n, bps = 10_000) {
+    return ix("close_perp", { bps, limit_price: bn(limitPrice) }, this.perpAccs());
+  }
+  perpAccs() {
+    return { ...this.auth, ledger: ledgerPda(this.me), bank: bankPda(this.me), trader: traderPda(this.me), market: perpPda(), perp_vault: perpVaultPda(), price_feed: ER_SOL_FEED };
+  }
+  marginIx(add: boolean, amount: bigint) {
+    return ix("margin", { add, amount: bn(amount) }, this.perpAccs());
+  }
+  setOrdersIx(tp: bigint, sl: bigint) {
+    return ix("set_orders", { tp: bn(tp), sl: bn(sl) }, this.perpAccs());
+  }
+  armTraderIx(taskId: bigint) {
+    return ix("arm_trader", { task_id: bn(taskId) }, { ...this.auth, trader: traderPda(this.me), ledger: ledgerPda(this.me), market: perpPda(), price_feed: ER_SOL_FEED });
+  }
+  liquidateIx(trader: PublicKey) {
+    return ix("liquidate", {}, { trader, market: perpPda(), price_feed: ER_SOL_FEED });
+  }
+  syncPerpsIx() {
+    return ix("sync_perps", {}, { payer: this.me, market: perpPda(), perp_vault: perpVaultPda() });
+  }
+  retirePerpsV1Ix() {
+    return ix("retire_perps_v1", {}, { admin: this.me, old_vault: perpVaultV1Pda() });
+  }
+  initPerpsIxs(capacity: bigint) {
+    return [ix("init_perps", { capacity: bn(capacity) }, { admin: this.me, market: perpPda(), perp_vault: perpVaultPda() }), ix("delegate_perps", {}, { admin: this.me, ...delegAccs("market", perpPda()) })];
+  }
+
+  claimIx(seriesId: bigint | number, owner = this.me) {
+    return ix("claim", {}, { ledger: ledgerPda(owner), bank: bankPda(owner), watcher: watcherPda(seriesId) });
+  }
+
+  withdrawIx(amount: bigint) {
+    return ix("withdraw", { amount: bn(amount) }, { owner: this.me, ledger: ledgerPda(this.me), bank: bankPda(this.me), user_ata: ata(this.me) });
+  }
+
+  lpDepositIx(amount: bigint) {
+    return ix("lp_deposit", { amount: bn(amount) }, { owner: this.me, lp: lpPda(this.me), user_ata: ata(this.me) });
+  }
+  lpRequestExitIx(shares: bigint) {
+    return ix("lp_request_exit", { shares: bn(shares) }, { owner: this.me, lp: lpPda(this.me) });
+  }
+  lpExitIx() {
+    return ix("lp_exit", {}, { owner: this.me, lp: lpPda(this.me), user_ata: ata(this.me) });
+  }
+
+  // ---------------------------------------------------------------- admin
+
+  initMintIx() {
+    return ix("init_test_mint", {}, { admin: this.me, mint: USDC_MINT });
+  }
+  adminMintIx(amount: bigint) {
+    return ix("admin_mint", { amount: bn(amount) }, { admin: this.me, mint: USDC_MINT, ata: ata(this.me) });
+  }
+  initPoolIx() {
+    return ix("init_pool", {}, { admin: this.me });
+  }
+  /** Open series `id` (must equal pool.series_count) and hand its watcher to the ER. */
+  createSeriesIxs(id: bigint | number, a: { dropBps: number; durationSecs: number; capacity: bigint; volBps: number; marginBps: number; asset?: number }) {
+    const watcher = watcherPda(id);
+    return [
+      ix("create_series", { args: { drop_bps: a.dropBps, duration_secs: bn(a.durationSecs), capacity: bn(a.capacity), vol_bps: a.volBps + (a.asset ?? 0) * 2 ** 24, margin_bps: a.marginBps } }, { admin: this.me, series: seriesPda(id), watcher, price_feed: ASSETS[a.asset ?? 0].baseFeed }),
+      ix("delegate_watcher", { series_id: bn(id) }, { admin: this.me, ...delegAccs("watcher", watcher) }),
+    ];
+  }
+  startWatchIx(id: bigint | number, taskId: bigint) {
+    return ix("start_watch", { task_id: bn(taskId) }, { admin: this.me, watcher: watcherPda(id), price_feed: ASSETS[assetOf(id)].erFeed, check_feed: ASSETS[assetOf(id)].baseFeed });
+  }
+  /** Permissionless: commit an ended watcher to Solana (Magic Action settles the pool). */
+  settleIx(id: bigint | number) {
+    return ix("settle", {}, { payer: this.me, watcher: watcherPda(id), series: seriesPda(id) });
+  }
+  /** Permissionless: one watcher check (the crank does this every 100ms). */
+  tickIx(id: bigint | number) {
+    const t = ix("tick", {}, { watcher: watcherPda(id), price_feed: ASSETS[assetOf(id)].erFeed });
+    t.keys.push({ pubkey: ASSETS[assetOf(id)].baseFeed, isSigner: false, isWritable: false }); // Pyth Core cross-check
+    return t;
+  }
+  rearmIx(id: bigint | number) {
+    return ix("rearm_settle", {}, { watcher: watcherPda(id), series: seriesPda(id) });
+  }
+}
+
+export const isAdmin = (k: PublicKey) => k.equals(ADMIN);

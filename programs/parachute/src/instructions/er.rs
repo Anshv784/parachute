@@ -292,3 +292,148 @@ pub fn handle_sell_cover(ctx: Context<SellCover>, cover: u64, min_refund: u64) -
     // refunds come only out of premiums this series took in, so the pool's reserve stays whole
     require!(refund <= w.premiums, ParaError::PoolLiquidity);
 
+    let l = &mut ctx.accounts.ledger;
+    sync_deposits(l, &ctx.accounts.bank);
+    let p = l.positions.iter_mut().find(|p| p.active == 1 && p.series_id == w.series_id).ok_or(ParaError::BadParams)?;
+    require!(cover <= p.cover, ParaError::Insufficient);
+    let basis = u64::try_from(p.premium as u128 * cover as u128 / p.cover as u128).map_err(|_| ParaError::Overflow)?;
+    p.premium -= basis;
+    p.cover -= cover;
+    if p.cover == 0 {
+        p.active = 0;
+    }
+    l.balance += refund;
+    l.total_premiums = l.total_premiums.saturating_sub(refund);
+    w.sold_cover -= cover;
+    w.premiums -= refund;
+    emit!(CoverSold { owner: l.owner, series_id: w.series_id, cover, refund, spot: price });
+    Ok(())
+}
+
+#[event]
+pub struct CoverSold {
+    pub owner: Pubkey,
+    pub series_id: u64,
+    pub cover: u64,
+    pub refund: u64,
+    pub spot: i64,
+}
+
+#[derive(Accounts)]
+pub struct SellCover<'info> {
+    /// The owner, or their session key.
+    pub authority: Signer<'info>,
+    /// CHECK: whose ledger this is; `authority` must be them or their session key
+    pub owner: UncheckedAccount<'info>,
+    #[account(seeds = [SESSION_SEED, owner.key().as_ref()], bump = session.bump)]
+    pub session: Option<Account<'info, Session>>,
+    /// CHECK: the series on Solana, read-only. Listed so its trades can be looked up by address
+    /// (the watcher's address is busy with ten crank runs a second).
+    #[account(seeds = [SERIES_SEED, &watcher.series_id.to_le_bytes()], bump)]
+    pub series: UncheckedAccount<'info>,
+    #[account(mut, seeds = [LEDGER_SEED, owner.key().as_ref()], bump = ledger.bump, has_one = owner)]
+    pub ledger: Account<'info, Ledger>,
+    #[account(seeds = [BANK_SEED, owner.key().as_ref()], bump = bank.bump)]
+    pub bank: Account<'info, Bank>,
+    #[account(mut, seeds = [WATCH_SEED, &watcher.series_id.to_le_bytes()], bump = watcher.bump)]
+    pub watcher: Account<'info, Watcher>,
+    /// CHECK: checked in oracle::er_sol
+    pub price_feed: UncheckedAccount<'info>,
+}
+
+/// Close a position on an ended series: a touch pays the full cover into the balance. Anyone
+/// may call it for anyone; it only ever credits the owner.
+pub fn handle_claim(ctx: Context<Claim>) -> Result<()> {
+    let w = &ctx.accounts.watcher;
+    require!(w.status != ST_LIVE, ParaError::NotSettled);
+    let l = &mut ctx.accounts.ledger;
+    sync_deposits(l, &ctx.accounts.bank);
+    let mut paid = 0u64;
+    for p in l.positions.iter_mut() {
+        if p.active == 1 && p.series_id == w.series_id {
+            if w.status == ST_TOUCHED {
+                paid += p.cover;
+            }
+            p.active = 0;
+        }
+    }
+    l.balance += paid;
+    l.total_payouts += paid;
+    emit!(Claimed { owner: l.owner, series_id: w.series_id, paid });
+    Ok(())
+}
+
+#[event]
+pub struct Claimed {
+    pub owner: Pubkey,
+    pub series_id: u64,
+    pub paid: u64,
+}
+
+#[derive(Accounts)]
+pub struct Claim<'info> {
+    #[account(mut, seeds = [LEDGER_SEED, ledger.owner.as_ref()], bump = ledger.bump)]
+    pub ledger: Account<'info, Ledger>,
+    #[account(seeds = [BANK_SEED, ledger.owner.as_ref()], bump = bank.bump)]
+    pub bank: Account<'info, Bank>,
+    #[account(seeds = [WATCH_SEED, &watcher.series_id.to_le_bytes()], bump = watcher.bump)]
+    pub watcher: Account<'info, Watcher>,
+}
+
+/// Withdraw to the wallet: debit the ledger, commit it, and a Magic Action pays the USDC out
+/// of the vault on Solana.
+pub fn handle_withdraw(ctx: Context<Withdraw>, amount: u64) -> Result<()> {
+    {
+        let l = &mut ctx.accounts.ledger;
+        sync_deposits(l, &ctx.accounts.bank);
+        require!(amount > 0 && amount <= l.balance, ParaError::Insufficient);
+        l.balance -= amount;
+        l.withdrawn_total += amount;
+    }
+    ctx.accounts.ledger.exit(&crate::ID)?;
+    let l_ai = ctx.accounts.ledger.to_account_info();
+    let action = CallHandler {
+        destination_program: crate::ID,
+        accounts: vec![
+            meta(ctx.accounts.bank.key(), true),
+            meta(l_ai.key(), false),
+            meta(ctx.accounts.pool.key(), false),
+            meta(ctx.accounts.vault.key(), true),
+            meta(ctx.accounts.user_ata.key(), true),
+            meta(anchor_spl::token::ID, false),
+        ],
+        args: ActionArgs::new(anchor_lang::InstructionData::data(&crate::instruction::PayOut {})),
+        // the owner's own action escrow pays the action's Solana fee
+        escrow_authority: ctx.accounts.owner.to_account_info(),
+        compute_units: 200_000,
+    };
+    // the owner pays for the commit (a wallet, not a delegated PDA: no fee vault needed)
+    MagicIntentBundleBuilder::new(ctx.accounts.owner.to_account_info(), ctx.accounts.magic_context.to_account_info(), ctx.accounts.magic_program.to_account_info())
+        .commit(&[l_ai.clone()])
+        .add_post_commit_actions([action])
+        .build_and_invoke()?;
+    Ok(())
+}
+
+#[derive(Accounts)]
+pub struct Withdraw<'info> {
+    #[account(mut)]
+    pub owner: Signer<'info>,
+    #[account(mut, seeds = [LEDGER_SEED, owner.key().as_ref()], bump = ledger.bump, has_one = owner)]
+    pub ledger: Account<'info, Ledger>,
+    #[account(seeds = [BANK_SEED, owner.key().as_ref()], bump = bank.bump)]
+    pub bank: Account<'info, Bank>,
+    /// CHECK: base-layer pool (action target)
+    #[account(seeds = [POOL_SEED], bump)]
+    pub pool: UncheckedAccount<'info>,
+    /// CHECK: the pool vault (action target; the action checks it)
+    pub vault: UncheckedAccount<'info>,
+    /// CHECK: the owner's USDC account (action target; the action checks it)
+    pub user_ata: UncheckedAccount<'info>,
+    /// CHECK: magic program
+    #[account(address = MAGIC_PROGRAM_ID)]
+    pub magic_program: UncheckedAccount<'info>,
+    /// CHECK: magic context
+    #[account(mut, address = MAGIC_CONTEXT_ID)]
+    pub magic_context: UncheckedAccount<'info>,
+}

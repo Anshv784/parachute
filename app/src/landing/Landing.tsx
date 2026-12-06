@@ -383,3 +383,102 @@ const ago = (t: number) => {
   return d < 60 ? `${Math.floor(d)}s ago` : d < 3600 ? `${Math.floor(d / 60)}m ago` : `${Math.floor(d / 3600)}h ago`;
 };
 
+/** What Parachute does that other prediction markets and perp DEXs don't, side by side. */
+const DIFF = [
+  {
+    tag: "Prediction markets",
+    title: "Pays at the touch, not at expiry",
+    them: "Markets settle when they close, days later, often by a vote.",
+    us: "A crash market resolves the moment SOL touches its line. YES is paid in about a second.",
+  },
+  {
+    tag: "Prediction markets",
+    title: "A wick can't resolve it",
+    them: "One bad tick or a thin oracle print can decide a market.",
+    us: "Two Pyth feeds must agree, and the price has to hold at or below the line for 2 seconds across 5+ prices. Every price is on a public receipt.",
+  },
+  {
+    tag: "Perps",
+    title: "Longs with a parachute",
+    them: "A crash liquidates your long at the worst moment and you get nothing back.",
+    us: "Open a long and buy YES above its liquidation price in one click. If SOL crashes, YES pays your margin back.",
+  },
+  {
+    tag: "Perps × markets",
+    title: "Markets that see the book",
+    them: "Prediction markets can't see where leverage is stacked.",
+    us: "Every crash market shows how many perp longs liquidate before SOL reaches its line: one pool, one price.",
+  },
+];
+function Different() {
+  return (
+    <section className="diff" id="different">
+      <p className="kicker">What's different</p>
+      <h2>Prediction markets and perps that work together.</h2>
+      <div className="diff-grid">
+        {DIFF.map((d) => (
+          <article className="diff-card" key={d.title}>
+            <span className="diff-tag mono">{d.tag}</span>
+            <h3>{d.title}</h3>
+            <p className="diff-them">
+              <b className="mono">Elsewhere</b>
+              {d.them}
+            </p>
+            <p className="diff-us">
+              <b className="mono">Parachute</b>
+              {d.us}
+            </p>
+          </article>
+        ))}
+      </div>
+    </section>
+  );
+}
+
+function End() {
+  return (
+    <footer className="end">
+      <LiveFeed />
+      <div className="end-cta">
+        <h2>
+          Next time SOL dumps,
+          <br />
+          <em>get paid for it.</em>
+        </h2>
+        <div className="cta-row">
+          <a className="btn btn-lg" href="/app" onClick={(e) => link(e, "/app")}>
+            Launch app
+          </a>
+          <a className="btn btn-lg btn-ghost" href="/docs" onClick={(e) => link(e, "/docs")}>
+            Read the docs
+          </a>
+        </div>
+      </div>
+      <div className="end-grid">
+        <div className="end-brand">
+          <Wordmark />
+          <p>Prediction markets on SOL crashes, and SOL perps on the same book. Built for memecoin traders.</p>
+        </div>
+        <div>
+          <b>Product</b>
+          <a href="/app/markets" onClick={(e) => link(e, "/app/markets")}>Crash markets</a>
+          <a href="/app/trade" onClick={(e) => link(e, "/app/trade")}>SOL-PERP</a>
+          <a href="/app/cover" onClick={(e) => link(e, "/app/cover")}>Bag cover</a>
+          <a href="/app/pool" onClick={(e) => link(e, "/app/pool")}>Pool</a>
+        </div>
+        <div>
+          <b>Learn</b>
+          <a href="/docs" onClick={(e) => link(e, "/docs")}>Docs</a>
+          <a href="#different">What's different</a>
+          <a href="/docs/pricing" onClick={(e) => link(e, "/docs/pricing")}>Pricing</a>
+          <a href="/app/proof" onClick={(e) => link(e, "/app/proof")}>Receipts</a>
+        </div>
+      </div>
+      <div className="end-word" aria-hidden>Parachute</div>
+      <div className="end-legal">
+        <span>Live on Solana devnet · test USDC only</span>
+        <span>Prediction markets + perps on Solana</span>
+      </div>
+    </footer>
+  );
+}

@@ -110,3 +110,75 @@ export const setPrefill = (prefill: State["prefill"]) => set({ prefill });
 export const lastWallet = () => localStorage.getItem(LAST);
 export const openConnect = (v = true) => set({ connectOpen: v });
 
+export async function refreshBase() {
+  const c = state.client;
+  try {
+    const [pool, series] = await Promise.all([c.pool(), c.allSeries()]);
+    set({ pool, series, loaded: true });
+  } catch {
+    set({ loaded: true });
+  }
+}
+export async function refreshWatchers() {
+  const live = state.series.filter((s) => !s.settled || Date.now() / 1000 - s.settledAt < 3600);
+  if (!live.length) return;
+  try {
+    const ws = await state.client.watchers(live.map((s) => s.id));
+    const watchers = { ...state.watchers };
+    live.forEach((s, i) => (watchers[s.id.toString()] = ws[i]));
+    set({ watchers });
+  } catch {
+    /* transient */
+  }
+}
+export async function refreshUser() {
+  const c = state.client;
+  if (!state.wallet) return;
+  try {
+    const me = state.wallet.publicKey;
+    const [ledger, bank, lp, usdc, sol, delegated] = await Promise.all([c.ledger(), c.bank(), c.lp(), c.usdc(), c.base.getBalance(me), c.isDelegated((await import("../chain/client")).ledgerPda(me))]);
+    if (state.wallet?.publicKey.equals(me)) set({ ledger, bank, lp, usdc, sol: sol / 1e9, delegated });
+  } catch {
+    /* transient */
+  }
+}
+export async function refreshPerps() {
+  const c = state.client;
+  try {
+    const me = state.wallet?.publicKey;
+    const [perp, trader] = await Promise.all([c.perpMarket(), me ? c.trader(me) : Promise.resolve(null)]);
+    if (!me || state.wallet?.publicKey.equals(me)) set({ perp, trader });
+  } catch {
+    /* transient */
+  }
+}
+async function refreshBook() {
+  try {
+    const [traders, perpVault] = await Promise.all([state.client.allTraders(), state.client.perpVault()]);
+    set({ traders: traders.map((x) => x.t).filter((t) => t.side !== 0), perpVault });
+  } catch {
+    /* transient */
+  }
+}
+export const refreshAll = () => Promise.all([refreshBase(), refreshUser(), refreshWatchers(), refreshPerps()]);
+
+let started = false;
+export function startPolling() {
+  if (started) return;
+  started = true;
+  refreshBase().then(refreshWatchers);
+  setInterval(refreshBase, 6000);
+  setInterval(refreshWatchers, 700);
+  setInterval(refreshUser, 4000);
+  refreshPerps();
+  refreshBook();
+  setInterval(refreshPerps, 1500);
+  setInterval(refreshBook, 5000);
+}
+
+/** Balance the ER ledger will see on the next buy: synced balance + deposits not yet picked up. */
+export function spendable(s: State): bigint {
+  if (!s.ledger) return 0n;
+  const pending = s.bank && s.bank.deposited > s.ledger.depositsSeen ? s.bank.deposited - s.ledger.depositsSeen : 0n;
+  return s.ledger.balance + pending;
+}

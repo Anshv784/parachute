@@ -211,3 +211,192 @@ function History({ s, fair }: { s: Series; fair: number }) {
   );
 }
 
+function MarketTicket({ s }: { s: Series }) {
+  const { paused, closed, ask, bid } = useMarket(s);
+  const ledger = useApp((x) => x.ledger);
+  const wallet = useApp((x) => x.wallet);
+  const [amt, setAmt] = useState("100");
+  const [steps, setSteps] = useState<Step[]>([]);
+  const [busy, setBusy] = useState(false);
+  const mine = ledger?.positions.find((p) => p.active && p.seriesId === s.id);
+  const pay = +amt || 0;
+  const cost = ask != null ? premiumFor(toUnits(pay), ask) : 0n;
+  async function buy() {
+    if (!wallet) return openConnect();
+    setBusy(true);
+    try {
+      await buyCover(s.id, toUnits(pay), cost, setSteps);
+    } catch {
+      /* shown */
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <aside className="tp mk-ticket">
+      <div className="tp-tabs">
+        <button className="on">Buy YES</button>
+        <span className="tp-tabs-r mono">{ASSETS[s.asset].sym} ≤ {usd(s.barrier)}</span>
+      </div>
+      <div className="tk-body">
+        <label className="tk-field">
+          <span className="muted small">Payout if YES</span>
+          <span className="usd-in big">
+            <span>$</span>
+            <input inputMode="decimal" value={amt} onChange={(e) => setAmt(e.target.value.replace(/[^\d.]/g, ""))} aria-label="YES payout" />
+          </span>
+        </label>
+        <div className="tk-chips">
+          {[25, 100, 250, 1000].map((v) => <button key={v} className={pay === v ? "on" : ""} onClick={() => setAmt(String(v))}>${v}</button>)}
+        </div>
+        <div className="tk-lines">
+          <div className="co-line"><span className="muted">Price per $1</span><span className="mono">{ask == null ? "—" : cents(ask)}</span></div>
+          <div className="co-line"><span className="muted">You pay</span><span className="mono">{usdc(cost)}</span></div>
+          <div className="co-line"><span className="muted">You get if YES</span><span className="mono pos">{usd(pay, 0)}</span></div>
+          <div className="co-line"><span className="muted">Sell back now for</span><span className="mono">{usdc(refundFor(toUnits(pay), bid))}</span></div>
+        </div>
+        {!closed && (
+          <button className="btn full" disabled={busy || paused || ask == null || pay < 1} onClick={buy}>
+            {!wallet ? "Connect wallet to trade" : busy ? "…" : paused ? "Paused at the line" : `Buy YES · ${usdc(cost)}`}
+          </button>
+        )}
+        {steps.length > 0 && <Steps steps={steps} />}
+        {mine && <Holding s={s} cover={mine.cover} premium={mine.premium} bid={bid} closed={closed || paused} />}
+        <p className="fine muted">Resolves YES once {ASSETS[s.asset].sym} holds at or below {usd(s.barrier)} for 2 seconds across 5+ prices, paid the moment it does. Sell back any time before then.</p>
+      </div>
+      <MarketInfo s={s} />
+    </aside>
+  );
+}
+
+function MarketInfo({ s }: { s: Series }) {
+  const w = useApp((x) => x.watchers[s.id.toString()]);
+  const now = useNow();
+  const sold = Number(w?.soldCover ?? s.soldCover) / 1e6, cap = Number(s.capacity) / 1e6;
+  const used = cap ? (sold / cap) * 100 : 0;
+  const d = (n: number) => (n > 1000 ? 0 : 2);
+  return (
+    <div className="mk-info">
+      <div className="tp-tabs"><button className="on">Market info</button><a className="tp-tabs-r linkish" href={`/app/proof/${s.id}`} onClick={(e) => link(e, `/app/proof/${s.id}`)}>receipt →</a></div>
+      <div className="side-kv">
+        <div><span className="muted">Market</span><span className="mono">#{s.id.toString()} · {ASSETS[s.asset].sym} −{s.dropBps / 100}%</span></div>
+        <div><span className="muted">Opened at</span><span className="mono">{usd(s.spotOpen, d(s.spotOpen))}</span></div>
+        <div><span className="muted">Line</span><span className="mono warn">{usd(s.barrier, d(s.barrier))}</span></div>
+        <div><span className="muted">Low so far</span><span className="mono">{usd((w?.low ?? s.low) || s.spotOpen, d(s.barrier))}</span></div>
+        <div><span className="muted">Ends</span><span className="mono">{s.expiry > now ? countdown(s.expiry - now) : "ended"}</span></div>
+        <div><span className="muted">Prices checked</span><span className="mono">{Number(w?.prints ?? s.prints).toLocaleString()}</span></div>
+        <div><span className="muted">Pricing vol</span><span className="mono">{(s.volBps / 100).toFixed(0)}%</span></div>
+      </div>
+      <div className="mk-cap">
+        <div className="side-kv"><div><span className="muted">YES sold / capacity</span><span className="mono">{usd(sold, 0)} / {usd(cap, 0)}</span></div></div>
+        <span className="use-bar wide"><i style={{ width: `${Math.max(1, Math.min(100, used))}%` }} /></span>
+      </div>
+      <div className="mk-feeds">
+        <span><i className="dot-live" /> Pyth Lazer · in rollup</span>
+        <span><i className="dot-live" /> Pyth Core · on Solana</span>
+      </div>
+    </div>
+  );
+}
+
+export function Holding({ s, cover, premium, bid, closed }: { s: Series; cover: bigint; premium: bigint; bid: number; closed: boolean }) {
+  const [busy, setBusy] = useState(false);
+  const value = refundFor(cover, bid);
+  const pnl = Number(value - premium) / 1e6;
+  return (
+    <div className="mk-hold">
+      <div>
+        <small className="muted">You hold</small>
+        <b className="mono">{usdc(cover, 0)} YES</b>
+        <small className="muted mono">cost {usdc(premium)} · now {usdc(value)} <span className={pnl >= 0 ? "pos" : "neg"}>({pnl >= 0 ? "+" : ""}{usd(pnl)})</span></small>
+      </div>
+      <button
+        className="btn btn-quiet btn-sm"
+        disabled={busy || closed || value <= 0n}
+        onClick={async () => {
+          setBusy(true);
+          try {
+            await sellCover(s.id, cover);
+          } catch (e) {
+            toast("err", msg(e));
+          } finally {
+            setBusy(false);
+          }
+        }}
+      >
+        {busy ? "…" : `Sell for ${usdc(value)}`}
+      </button>
+    </div>
+  );
+}
+
+/** Odds over the last ~90 minutes (the pricing formula applied to each SOL print) and the
+ * market's latest YES trades, read from the rollup. */
+function OddsAndFeed({ s }: { s: Series }) {
+  const pts = useAssetSeries(ASSETS[s.asset].cb);
+  const client = useApp((x) => x.client);
+  const [trades, setTrades] = useState<Trade[]>([]);
+  useEffect(() => {
+    let on = true;
+    const load = () => client.recentTrades(seriesPda(s.id), 6).then((t) => on && setTrades(t.filter((x) => x.name === "CoverBought" || x.name === "CoverSold")), () => {});
+    load();
+    const t = setInterval(load, 8000);
+    return () => {
+      on = false;
+      clearInterval(t);
+    };
+  }, [client, s.id]);
+  const odds = pts.filter((p) => p.t / 1000 < s.expiry).map((p) => (p.p > s.barrier ? touchFairBps(p.p, s.barrier, s.volBps, s.expiry - p.t / 1000) : 10_000) / 100);
+  const first = odds[0] ?? 0, last = odds[odds.length - 1] ?? 0;
+  return (
+    <div className="mk-extra">
+      {odds.length > 2 && (
+        <div className="mk-odds-chart">
+          <div className="mk-oc-head small">
+            <span className="muted">YES odds · last {Math.round((pts[pts.length - 1].t - pts[0].t) / 60000)}m</span>
+            <span className="mono">
+              {first.toFixed(1)}% → {last.toFixed(1)}% <span className={last >= first ? "neg" : "pos"}>({last >= first ? "+" : ""}{(last - first).toFixed(1)})</span>
+            </span>
+          </div>
+          <Spark data={odds} h={140} />
+        </div>
+      )}
+      <div className="mk-feed">
+        <div className="mf-title">
+          <span>Latest trades</span>
+          {trades.length > 0 && <small className="muted">{trades.length} most recent · tap a row for the transaction</small>}
+        </div>
+        {!trades.length ? (
+          <p className="tp-empty" style={{ padding: "18px 0" }}>No trades yet. Be the first.</p>
+        ) : (
+          <table className="mf-table">
+            <thead>
+              <tr><th>Side</th><th>YES</th><th>Paid</th><th>Per $1</th><th>Trader</th><th>Time</th></tr>
+            </thead>
+            <tbody>
+              {trades.slice(0, 6).map((t) => {
+                const buy = t.name === "CoverBought";
+                const cover = Number(t.data.cover.toString()) / 1e6;
+                const paid = Number((buy ? t.data.premium : t.data.refund).toString()) / 1e6;
+                return (
+                  <tr key={t.sig + t.name} onClick={() => window.open(explorer(t.sig, CLUSTER, true), "_blank", "noopener")} title="View transaction">
+                    <td><span className={`mf-side ${buy ? "buy" : "sell"}`}>{buy ? "Buy" : "Sell"}</span></td>
+                    <td className="mono">{usd(cover, 0)}</td>
+                    <td className="mono">{usd(paid, 2)}</td>
+                    <td className="mono muted">{cover ? `${((paid / cover) * 100).toFixed(1)}¢` : "—"}</td>
+                    <td className="mono muted">{short(t.data.owner.toBase58(), 4)}</td>
+                    <td className="mono muted">{ago(t.time)}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        )}
+      </div>
+    </div>
+  );
+}
+const ago = (t: number) => {
+  const d = Math.max(0, Date.now() / 1000 - t);
+  return d < 60 ? `${Math.floor(d)}s ago` : d < 3600 ? `${Math.floor(d / 60)}m ago` : `${Math.floor(d / 3600)}h ago`;
+};

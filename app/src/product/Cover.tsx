@@ -175,3 +175,125 @@ function Holdings({ holdings, setHoldings, loading }: { holdings: Holding[]; set
   );
 }
 
+function AddManual({ onAdd }: { onAdd: (h: Holding) => void }) {
+  const toks = knownTokens();
+  const [open, setOpen] = useState(false);
+  const [sym, setSym] = useState(toks[1]?.symbol ?? "SOL");
+  const [val, setVal] = useState("1000");
+  if (!open)
+    return (
+      <button className="linkish add" onClick={() => setOpen(true)}>
+        + Add a holding by hand
+      </button>
+    );
+  return (
+    <form
+      className="manual"
+      onSubmit={(e) => {
+        e.preventDefault();
+        const t = toks.find((x) => x.symbol === sym)!;
+        const v = +val;
+        if (!(v > 0)) return;
+        onAdd({ mint: t.mint, symbol: t.symbol, name: t.name, image: t.image, amount: 0, price: 0, value: v, beta: t.beta, measured: true, include: true });
+        setOpen(false);
+      }}
+    >
+      <select value={sym} onChange={(e) => setSym(e.target.value)}>
+        {toks.map((t) => (
+          <option key={t.symbol}>{t.symbol}</option>
+        ))}
+      </select>
+      <div className="usd-in">
+        <span>$</span>
+        <input inputMode="decimal" value={val} onChange={(e) => setVal(e.target.value.replace(/[^\d.]/g, ""))} />
+      </div>
+      <button className="btn btn-quiet btn-sm">Add</button>
+    </form>
+  );
+}
+
+function Desk({ holdings }: { holdings: Holding[] }) {
+  const series = useApp((s) => s.series);
+  const watchers = useApp((s) => s.watchers);
+  const loaded = useApp((s) => s.loaded);
+  const live = useLiveSol();
+  const now = useNow();
+  const open = useMemo(() => series.filter((s) => s.asset === 0 && !s.settled && s.expiry - SALES_CLOSE_SECS > now && (watchers[s.id.toString()]?.status ?? 0) === 0).sort((a, b) => Number(b.dropBps >= 500) - Number(a.dropBps >= 500) || a.dropBps - b.dropBps || a.expiry - b.expiry), [series, watchers, Math.floor(now / 10)]);
+  const [pick, setPick] = useState<bigint | null>(null);
+  // default to the −20% "crash" floor when it's on sale
+  const sel = open.find((s) => s.id === pick) ?? open.find((s) => s.dropBps === 2000) ?? open[0];
+  const st = bagStats(holdings);
+  const suggested = sel ? coverFor(st.value, st.beta, sel.dropBps) : 0;
+  const [scale, setScale] = useState(100);
+  const cover = Math.max(0, Math.round((suggested * scale) / 100));
+
+  return (
+    <section className="panel desk">
+      <div className="panel-head">
+        <h2>2 · Your floor</h2>
+        <a href="/app/proof" onClick={(e) => link(e, "/app/proof")} className="muted small">
+          how payouts are decided →
+        </a>
+      </div>
+      {!loaded ? (
+        <div className="series-list">
+          <div className="series skeleton" />
+          <div className="series skeleton" />
+        </div>
+      ) : !open.length ? (
+        <div className="empty">
+          <b>No cover on sale right this second.</b>
+          <p className="muted small">New weekly series open regularly. Check the receipts page for live and past series.</p>
+        </div>
+      ) : (
+        <div className="series-list" role="radiogroup">
+          {open.map((s) => (
+            <SeriesOption key={s.id.toString()} s={s} on={sel?.id === s.id} onPick={() => setPick(s.id)} spot={live.price} now={now} />
+          ))}
+        </div>
+      )}
+      {sel && <WatchBar s={sel} w={watchers[sel.id.toString()]} compact />}
+      {sel && <Checkout s={sel} cover={cover} suggested={suggested} scale={scale} setScale={setScale} bagValue={st.value} beta={st.beta} spot={live.price} now={now} />}
+      {sel && st.exposure > 0 && <PerpAlt exposure={st.exposure} s={sel} spot={live.price} premiumPerUsd={quoteFor(sel, live.price, now)} cover={cover} />}
+    </section>
+  );
+}
+
+/** The other way to hedge: short SOL-PERP sized to the bag's SOL exposure. */
+function PerpAlt({ exposure, s, spot, premiumPerUsd, cover }: { exposure: number; s: Series; spot: number; premiumPerUsd: number | null; cover: number }) {
+  const lev = 3;
+  const size = Math.round(exposure);
+  const coll = Math.ceil(size / lev);
+  const liq = spot ? liqPrice(SIDE_SHORT, spot, size, coll) : 0;
+  const drop = s.dropBps / 10_000;
+  return (
+    <div className="perp-alt">
+      <div className="pa-head">
+        <b>Or hedge with a perp</b>
+        <span className="muted small">same pool</span>
+      </div>
+      <div className="pa-cols">
+        <div>
+          <small className="muted">Parachute (above)</small>
+          <span>Pays <b className="pos">{usd(cover, 0)}</b> if SOL touches −{s.dropBps / 100}%</span>
+          <span className="muted small">Costs {premiumPerUsd == null ? "—" : usd((cover * premiumPerUsd) / 10_000, 2)}, once. Nothing else to lose.</span>
+        </div>
+        <div>
+          <small className="muted">Short {usd(size, 0)} SOL-PERP · {lev}x</small>
+          <span>Gains <b className="pos">{usd(size * drop, 0)}</b> if SOL falls {s.dropBps / 100}%</span>
+          <span className="muted small">{usd(coll, 0)} margin. Gives back your bag's rally; liquidated if SOL reaches {liq ? usd(liq, 2) : "—"}.</span>
+        </div>
+      </div>
+      <button
+        className="btn btn-ghost btn-sm"
+        onClick={() => {
+          setPrefill({ side: SIDE_SHORT, size, collateral: coll });
+          navigate("/app/trade");
+        }}
+      >
+        Set up the short →
+      </button>
+    </div>
+  );
+}
+

@@ -91,3 +91,52 @@ function ReceiptList() {
   );
 }
 
+function Receipt({ s, w }: { s: Series; w: Watcher | null | undefined }) {
+  const r = s.settled ? s : null;
+  const src = r ?? w;
+  const rows: [string, React.ReactNode][] = [
+    ["Barrier", <span className="mono">{usd(s.barrier, 4)} ({ASSETS[s.asset].sym} −{s.dropBps / 100}% from {usd(s.spotOpen, 4)})</span>],
+    ["Window", <span className="mono">{new Date(s.openTs * 1000).toLocaleString()} → {new Date(s.expiry * 1000).toLocaleString()}</span>],
+    ["Verdict", <b>{(w?.status ?? s.status) === 1 ? "TOUCHED" : (w?.status ?? s.status) === 2 ? "Expired, no touch" : "Live"}</b>],
+    ["Touch began", src && src.touchTs ? <span className="mono">{new Date(src.touchTs * 1000).toLocaleString()} at {usd(src.touchPrice, 4)}</span> : "—"],
+    ["Low / high seen", src ? <span className="mono">{usd(src.low, 4)} / {usd(src.high, 4)}</span> : "—"],
+    ["Distinct prints hashed", src ? <span className="mono">{Number(src.prints).toLocaleString()}</span> : "—"],
+    ["Price checks (every 100ms)", w ? <span className="mono">{Number(w.crankRuns).toLocaleString()}</span> : "—"],
+    ["Print hash chain", src ? <code className="hash">{src.tickHash}</code> : "—"],
+    ["Cover sold / premiums", <span className="mono">{usdc(w?.soldCover ?? s.soldCover)} / {usdc(w?.premiums ?? s.premiums)} · {w?.nPolicies ?? s.nPolicies} buyers</span>],
+    ["Settled on Solana", r ? <span className="mono">{new Date(r.settledAt * 1000).toLocaleString()}</span> : "not yet"],
+  ];
+  return (
+    <div className="receipt">
+      <a className="muted small" href="/app/proof" onClick={(e) => link(e, "/app/proof")}>
+        ← all receipts
+      </a>
+      <div className="page-head">
+        <h1>Market #{s.id.toString()}</h1>
+      </div>
+      <WatchBar s={s} w={w} />
+      {(w?.status ?? s.status) === 1 && src && src.touchTs > 0 && (
+        <ShareCard d={{ seriesId: s.id, dropBps: s.dropBps, touchPrice: src.touchPrice, touchTs: src.touchTs, confirmSecs: Math.max(2, (w?.endedAt || s.settledAt) - src.touchTs) }} />
+      )}
+      <div className="panel rtable">
+        {rows.map(([k, v]) => (
+          <div className="rt-row" key={k}>
+            <span className="muted">{k}</span>
+            <span>{v}</span>
+          </div>
+        ))}
+      </div>
+      <p className="fine muted">
+        Accounts:{" "}
+        <a href={addrLink(seriesPda(s.id).toBase58(), CLUSTER)} target="_blank" rel="noreferrer">
+          series (Solana)
+        </a>{" "}
+        ·{" "}
+        <a href={addrLink(watcherPda(s.id).toBase58(), CLUSTER)} target="_blank" rel="noreferrer">
+          watcher
+        </a>
+        . Re-derive the hash: sha256(prev ‖ price_i64_le ‖ publish_time_i64_le) over every distinct SOL price the watcher read.
+      </p>
+    </div>
+  );
+}

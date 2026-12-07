@@ -368,3 +368,116 @@ const Line = ({ k, v }: { k: string; v: React.ReactNode }) => (
   </div>
 );
 
+export function PositionCard({ t }: { t: Trader }) {
+  const live = useLiveSol();
+  const ledger = useApp((s) => s.ledger);
+  const series = useApp((s) => s.series);
+  const m = useApp((s) => s.perp);
+  const [busy, setBusy] = useState("");
+  const [tp, setTp] = useState(t.tp ? t.tp.toFixed(2) : "");
+  const [sl, setSl] = useState(t.sl ? t.sl.toFixed(2) : "");
+  const [mAmt, setMAmt] = useState("");
+  const now = useNow();
+  async function act(k: string, f: () => Promise<unknown>) {
+    setBusy(k);
+    try {
+      await f();
+    } catch (e) {
+      toast("err", msg(e));
+    } finally {
+      setBusy("");
+    }
+  }
+  const fund = traderFunding(t, m) / 1e6;
+  const pnl = (traderPnl(t, live.price) - traderFunding(t, m)) / 1e6;
+  const coll = Number(t.collateral) / 1e6;
+  const liq = liqPrice(t.side, t.entry, Number(t.size), Number(t.collateral));
+  const dist = live.price ? ((live.price - liq) / live.price) * 100 : 0;
+  const chutes = (ledger?.positions ?? []).filter((p) => p.active).map((p) => ({ p, s: series.find((s) => s.id === p.seriesId) })).filter((x) => x.s && !x.s.settled && x.s.barrier > liq && t.side === SIDE_LONG);
+  return (
+    <section className="panel poscard">
+      <div className="pc-head">
+        <span className={`pill ${t.side === SIDE_LONG ? "pill-live" : "pill-neg"}`}>{t.side === SIDE_LONG ? "LONG" : "SHORT"} {(Number(t.size) / Number(t.collateral)).toFixed(1)}x</span>
+        <b className="mono">{usdc(t.size, 0)} SOL-PERP</b>
+        <div className="pc-close">
+          {[2500, 5000].map((b) => (
+            <button key={b} className="btn btn-quiet btn-sm" disabled={!!busy} onClick={() => act(`c${b}`, () => closePerp(b))}>
+              {busy === `c${b}` ? "…" : `Close ${b / 100}%`}
+            </button>
+          ))}
+          <button className="btn btn-quiet btn-sm" disabled={!!busy} onClick={() => act("c", () => closePerp())}>
+            {busy === "c" ? "Closing…" : "Close all"}
+          </button>
+        </div>
+      </div>
+      <div className="pc-grid">
+        <div><small className="muted">PnL after funding</small><b className={`mono ${pnl >= 0 ? "pos" : "neg"}`}>{pnl >= 0 ? "+" : ""}{usd(pnl, 2)} <small>({((pnl / coll) * 100).toFixed(1)}%)</small></b></div>
+        <div><small className="muted">Entry → mark</small><b className="mono">{t.entry.toFixed(3)} → {live.price ? live.price.toFixed(3) : "—"}</b></div>
+        <div><small className="muted">Liquidation</small><b className="mono neg">{liq.toFixed(3)} <small className="muted">{Math.abs(dist).toFixed(1)}% away</small></b></div>
+        <div><small className="muted">Collateral · funding</small><b className="mono">{usd(coll, 2)} <small className={fund > 0 ? "neg" : "pos"}>{fund > 0 ? "−" : "+"}{usd(Math.abs(fund), 4)}</small></b></div>
+      </div>
+      <div className="pc-orders">
+        <label>
+          <small className="muted">Take profit</small>
+          <span className="usd-in"><span>$</span><input inputMode="decimal" placeholder={t.side === SIDE_LONG ? "above mark" : "below mark"} value={tp} onChange={(e) => setTp(e.target.value.replace(/[^\d.]/g, ""))} /></span>
+        </label>
+        <label>
+          <small className="muted">Stop loss</small>
+          <span className="usd-in"><span>$</span><input inputMode="decimal" placeholder={t.side === SIDE_LONG ? "below mark" : "above mark"} value={sl} onChange={(e) => setSl(e.target.value.replace(/[^\d.]/g, ""))} /></span>
+        </label>
+        <button className="btn btn-quiet btn-sm" disabled={!!busy} onClick={() => act("o", () => setOrders(+tp || 0, +sl || 0))}>
+          {busy === "o" ? "…" : "Set orders"}
+        </button>
+        <label>
+          <small className="muted">Margin</small>
+          <span className="usd-in"><span>$</span><input inputMode="decimal" placeholder="amount" value={mAmt} onChange={(e) => setMAmt(e.target.value.replace(/[^\d.]/g, ""))} /></span>
+        </label>
+        <div className="pc-mbtns">
+          <button className="btn btn-quiet btn-sm" disabled={!!busy || !(+mAmt > 0)} onClick={() => act("ma", () => changeMargin(true, toUnits(+mAmt)).then(() => setMAmt("")))}>Add</button>
+          <button className="btn btn-quiet btn-sm" disabled={!!busy || !(+mAmt > 0)} onClick={() => act("mr", () => changeMargin(false, toUnits(+mAmt)).then(() => setMAmt("")))}>Remove</button>
+        </div>
+      </div>
+      <div className="pc-watch small muted">
+        <span className={`pulse-dot ${t.armedUntil > now ? "" : "off"}`} />
+        {t.armedUntil > now ? (
+          <>Checked every 100ms{t.tp || t.sl ? <> · TP <b className="mono">{t.tp ? usd(t.tp, 2) : "—"}</b> · SL <b className="mono">{t.sl ? usd(t.sl, 2) : "—"}</b></> : " for liquidation"} · armed {countdown(t.armedUntil - now)}</>
+        ) : (
+          <>Order watcher not armed — setting orders arms it.</>
+        )}
+      </div>
+      {chutes.length > 0 ? (
+        <div className="pc-chute">
+          <span className="pulse-dot" />
+          Parachute packed: {chutes.map(({ p, s }) => <b key={s!.id.toString()} className="mono">{usdc(p.cover)} if SOL touches {usd(s!.barrier)}</b>)} — pays before your liquidation.
+        </div>
+      ) : t.side === SIDE_LONG ? (
+        <div className="pc-chute muted">No parachute on this long. <a className="linkish" href="/app/markets" onClick={(e) => link(e, "/app/markets")}>Buy YES on a crash market</a> above {usd(liq)} to cover it.</div>
+      ) : null}
+    </section>
+  );
+}
+
+function Book() {
+  const traders = useApp((s) => s.traders);
+  const live = useLiveSol();
+  const me = useApp((s) => s.wallet?.publicKey);
+  if (!traders.length) return <p className="tp-empty">No open positions.</p>;
+  return (
+    <div className="book">
+      <div className="book-rows">
+        {traders.slice(0, 12).map((t, i) => {
+          const pnl = traderPnl(t, live.price) / 1e6;
+          return (
+            <div key={i} className={`book-row ${me && t.owner.equals(me) ? "mine" : ""}`}>
+              <span className={t.side === SIDE_LONG ? "pos" : "neg"}>{t.side === SIDE_LONG ? "Long" : "Short"}</span>
+              <span className="mono">{usdc(t.size, 0)}</span>
+              <span className="mono muted">@ {t.entry.toFixed(3)}</span>
+              <span className="mono muted">liq {liqPrice(t.side, t.entry, Number(t.size), Number(t.collateral)).toFixed(2)}</span>
+              <span className={`mono ${pnl >= 0 ? "pos" : "neg"}`}>{pnl >= 0 ? "+" : ""}{usd(pnl, 2)}</span>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}

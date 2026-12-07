@@ -297,3 +297,122 @@ function PerpAlt({ exposure, s, spot, premiumPerUsd, cover }: { exposure: number
   );
 }
 
+function quoteFor(s: Series, spot: number, now: number) {
+  if (!spot || spot <= s.barrier) return null;
+  return quoteBps(touchFairBps(spot, s.barrier, s.volBps, s.expiry - now), s.marginBps);
+}
+
+function SeriesOption({ s, on, onPick, spot, now }: { s: Series; on: boolean; onPick: () => void; spot: number; now: number }) {
+  const w = useApp((st) => st.watchers[s.id.toString()]);
+  const sold = w?.soldCover ?? s.soldCover;
+  const left = s.capacity - sold;
+  const q = quoteFor(s, spot, now);
+  return (
+    <button role="radio" aria-checked={on} className={`series ${on ? "on" : ""}`} onClick={onPick}>
+      <span className="s-drop mono">−{(s.dropBps / 100).toFixed(s.dropBps % 100 ? 2 : 0)}%</span>
+      <span className="s-mid">
+        <b>
+          SOL touches {usd(s.barrier)}
+          {s.dropBps < 500 && <span className="tag-demo">demo · short window</span>}
+        </b>
+        <small className="muted">ends in {countdown(s.expiry - now)} · {usdc(left, 0)} cover left</small>
+      </span>
+      <span className="s-price">
+        <b className="mono">{q == null ? "—" : `${(q / 100).toFixed(q < 100 ? 2 : 1)}¢`}</b>
+        <small className="muted">per $1</small>
+      </span>
+    </button>
+  );
+}
+
+function Checkout({ s, cover, suggested, scale, setScale, bagValue, beta, spot, now }: { s: Series; cover: number; suggested: number; scale: number; setScale: (n: number) => void; bagValue: number; beta: number; spot: number; now: number }) {
+  const wallet = useApp((x) => x.wallet);
+  const bal = useApp(spendable);
+  const sol = useApp((x) => x.sol);
+  const w = useApp((x) => x.watchers[s.id.toString()]);
+  const [steps, setSteps] = useState<Step[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [manual, setManual] = useState("");
+  const coverUsd = manual ? +manual || 0 : cover;
+  const q = quoteFor(s, spot, now);
+  const coverUnits = toUnits(coverUsd);
+  const premium = q == null ? 0n : premiumFor(coverUnits, q);
+  const left = s.capacity - (w?.soldCover ?? s.soldCover);
+  const tooBig = coverUnits > left;
+  const atBarrier = (w?.belowPrints ?? 0) > 0;
+  const expectedLoss = bagValue * Math.min(1, beta * (s.dropBps / 10_000));
+  const lowSol = wallet && sol < 0.02;
+
+  async function buy() {
+    if (!wallet) return openConnect();
+    setBusy(true);
+    try {
+      await buyCover(s.id, coverUnits, premium, setSteps);
+    } catch {
+      /* shown in steps + toast */
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="checkout">
+      <div className="panel-head">
+        <h2>3 · Cover</h2>
+        {suggested > 0 && !manual && (
+          <div className="scale">
+            {[50, 100, 150].map((p) => (
+              <button key={p} className={scale === p ? "on" : ""} onClick={() => setScale(p)}>
+                {p === 100 ? "matched" : `${p}%`}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+      <div className="co-lines">
+        <div className="co-line">
+          <span>Payout if SOL touches {usd(s.barrier)}</span>
+          <span className="usd-in big">
+            <span>$</span>
+            <input inputMode="decimal" value={manual || (cover ? String(cover) : "")} placeholder="0" onChange={(e) => setManual(e.target.value.replace(/[^\d.]/g, ""))} />
+          </span>
+        </div>
+        {bagValue > 0 && (
+          <p className="co-explain muted small">
+            Your bag is expected to lose about <b className="neg">{usd(expectedLoss, 0)}</b> if SOL falls {s.dropBps / 100}%. {manual ? "" : scale === 100 ? "This cover matches it." : ""}
+          </p>
+        )}
+        <div className="co-line">
+          <span>Premium (all you can lose)</span>
+          <b className="mono big-num">{q == null ? "—" : usdc(premium)}</b>
+        </div>
+        <div className="co-line muted small">
+          <span>Implied chance of a touch</span>
+          <span className="mono">{q == null ? "—" : `${(touchFairBps(spot, s.barrier, s.volBps, s.expiry - now) / 100).toFixed(1)}%`}</span>
+        </div>
+        {wallet && (
+          <div className="co-line muted small">
+            <span>Your Parachute balance</span>
+            <span className="mono">{usdc(bal)}</span>
+          </div>
+        )}
+      </div>
+      {steps.length > 0 && <Steps steps={steps} />}
+      <button className="btn btn-lg full" disabled={busy || (wallet != null && (coverUsd < 1 || tooBig || q == null || atBarrier))} onClick={buy}>
+        {!wallet ? "Connect wallet to buy" : busy ? "Working…" : atBarrier ? "Paused: SOL is at the barrier" : tooBig ? "Not enough cover left" : coverUsd < 1 ? "Enter cover amount" : `Buy ${usd(coverUsd, 0)} cover for ${usdc(premium)}`}
+      </button>
+      {lowSol && (
+        <p className="hint warn small">
+          Your wallet has {sol.toFixed(3)} SOL. You need ~0.02 devnet SOL for account rent and fees — get some at{" "}
+          <a href="https://faucet.solana.com" target="_blank" rel="noreferrer">
+            faucet.solana.com
+          </a>
+          .
+        </p>
+      )}
+      <p className="fine muted">
+        Fills instantly with no gas. Cover pays if SOL stays at or below {usd(s.barrier)} for 2 seconds before {new Date(s.expiry * 1000).toLocaleString()}.
+      </p>
+    </div>
+  );
+}

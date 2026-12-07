@@ -121,3 +121,61 @@ export default function PoolPage() {
   );
 }
 
+const Kpi = ({ l, v, sub }: { l: string; v: string; sub?: string }) => (
+  <div className="kpi">
+    <span className="muted small">{l}</span>
+    <b className="mono">{v}</b>
+    {sub && <small className="faint">{sub}</small>}
+  </div>
+);
+
+function LpBox({ mine, sharePx, now }: { mine: number; sharePx: number; now: number }) {
+  const lp = useApp((s) => s.lp);
+  const [amt, setAmt] = useState("500");
+  const [busy, setBusy] = useState(false);
+  const go = async (f: () => Promise<void>) => {
+    setBusy(true);
+    try {
+      await f();
+    } catch (e) {
+      toast("err", msg(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="lpbox">
+      <div className="lp-val">
+        <b className="mono huge">${mine.toFixed(2)}</b>
+        <span className="muted small">
+          {lp ? `deposited ${usdc(lp.deposited)} · withdrawn ${usdc(lp.withdrawn)}` : "No position yet"}
+        </span>
+      </div>
+      <div className="wd-row">
+        <div className="usd-in">
+          <span>$</span>
+          <input inputMode="decimal" value={amt} onChange={(e) => setAmt(e.target.value.replace(/[^\d.]/g, ""))} />
+        </div>
+        <button className="btn btn-sm" disabled={busy || !(+amt > 0)} onClick={() => go(() => lpDeposit(toUnits(+amt)))}>
+          Deposit
+        </button>
+      </div>
+      {lp && lp.shares > 0n && (
+        <button className="btn btn-quiet btn-sm" disabled={busy} onClick={() => go(() => lpRequestExit(lp.shares))}>
+          Queue exit of ${(Number(lp.shares) * sharePx).toFixed(2)}
+        </button>
+      )}
+      {lp && lp.pendingShares > 0n && (
+        <div className="claim">
+          <span className="small">
+            ${(Number(lp.pendingShares) * sharePx).toFixed(2)} queued · {now < lp.unlockAt ? `unlocks in ${countdown(lp.unlockAt - now)}` : "ready"}
+          </span>
+          <button className="btn btn-sm" disabled={busy || now < lp.unlockAt} onClick={() => go(lpExit)}>
+            Withdraw
+          </button>
+        </div>
+      )}
+      <p className="fine muted">Exits wait until every series live today has expired and settled, so nobody can leave the pool in the middle of a crash.</p>
+    </div>
+  );
+}

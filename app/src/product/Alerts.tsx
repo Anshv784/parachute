@@ -102,3 +102,87 @@ export function AlertsBell() {
     }
   }, [Math.floor(live.price * 100), series, watchers, ledger, trader]);
 
+  useEffect(() => {
+    if (!open) return;
+    const close = (e: MouseEvent) => !box.current?.contains(e.target as Node) && setOpen(false);
+    const esc = (e: KeyboardEvent) => e.key === "Escape" && setOpen(false);
+    document.addEventListener("mousedown", close);
+    document.addEventListener("keydown", esc);
+    return () => {
+      document.removeEventListener("mousedown", close);
+      document.removeEventListener("keydown", esc);
+    };
+  }, [open]);
+
+  const all = useMemo(() => {
+    const m = new Map<string, Note>();
+    for (const n of [...notes, ...resolved]) if (!m.has(n.id)) m.set(n.id, n);
+    return [...m.values()].sort((a, b) => b.t - a.t).slice(0, 30);
+  }, [notes, resolved]);
+  const unread = all.filter((n) => n.t > seen).length;
+
+  const markRead = () => {
+    const t = Date.now();
+    localStorage.setItem(SEEN, String(t));
+    setSeen(t);
+  };
+
+  return (
+    <div className="nt-wrap" ref={box}>
+      <button className={`bell ${open ? "on" : ""}`} title="Notifications" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+          <path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9" />
+          <path d="M10.3 21a1.94 1.94 0 0 0 3.4 0" />
+        </svg>
+        {unread > 0 && <span className="nt-badge">{unread > 9 ? "9+" : unread}</span>}
+      </button>
+      {open && (
+        <div className="nt-pop" role="dialog" aria-label="Notifications">
+          <div className="nt-head">
+            <b>Notifications</b>
+            {unread > 0 && <button className="linkish" onClick={markRead}>Mark all read</button>}
+          </div>
+          <div className="nt-list">
+            {!all.length && <p className="nt-empty muted">Nothing yet. Market resolutions, payouts and price warnings show up here.</p>}
+            {all.map((n) => (
+              <button
+                key={n.id}
+                className={`nt-item ${n.t > seen ? "new" : ""}`}
+                onClick={() => {
+                  if (n.href) navigate(n.href);
+                  setOpen(false);
+                }}
+              >
+                <span className={`nt-ic ${n.kind}`}>{ICON[n.kind]}</span>
+                <span className="nt-txt">
+                  <b>{n.title}</b>
+                  <small>{n.body}</small>
+                  <small className="nt-t">{ago(n.t)}</small>
+                </span>
+              </button>
+            ))}
+          </div>
+          <div className="nt-foot">
+            <span>
+              <b>Desktop alerts</b>
+              <small className="muted">Payouts, −2% from a line, near liquidation</small>
+            </span>
+            <button
+              className={`nt-switch ${push ? "on" : ""}`}
+              role="switch"
+              aria-checked={push}
+              onClick={async () => {
+                const next = !push;
+                if (next && "Notification" in window && Notification.permission === "default") await Notification.requestPermission();
+                localStorage.setItem(KEY, next ? "1" : "0");
+                setPush(next);
+              }}
+            >
+              <i />
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

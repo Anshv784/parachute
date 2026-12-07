@@ -267,3 +267,104 @@ function Ticket(p: { side: number; setSide: (n: number) => void; coll: string; s
   const busyPos = trader && trader.side !== 0;
   const total = collateral + fee + (withChute ? Number(premium) / 1e6 : 0);
 
+  async function go() {
+    if (!wallet) return openConnect();
+    setBusy(true);
+    try {
+      await openPerp(side, toUnits(collateral), toUnits(size), withChute ? { seriesId: chosen!.id, cover: toUnits(coverUsd), premium } : null, setSteps);
+    } catch {
+      /* in steps + toast */
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <aside className="panel ticket">
+      <div className="seg seg-side" role="tablist">
+        <button className={side === SIDE_LONG ? "on long" : ""} onClick={() => setSide(SIDE_LONG)}>Long</button>
+        <button className={side === SIDE_SHORT ? "on short" : ""} onClick={() => setSide(SIDE_SHORT)}>Short</button>
+      </div>
+      <label className="tk-field">
+        <span className="muted small">Collateral</span>
+        <span className="usd-in big">
+          <span>$</span>
+          <input inputMode="decimal" value={coll} onChange={(e) => setColl(e.target.value.replace(/[^\d.]/g, ""))} />
+        </span>
+      </label>
+      <div className="tk-field">
+        <div className="tk-lev-head">
+          <span className="muted small">Leverage</span>
+          <b className="mono">{lev}x</b>
+        </div>
+        <input type="range" min={1} max={PERP.maxLeverage} value={lev} onChange={(e) => setLev(+e.target.value)} className="lev-range" />
+        <div className="scale">
+          {LEVS.map((l) => (
+            <button key={l} className={lev === l ? "on" : ""} onClick={() => setLev(l)}>{l}x</button>
+          ))}
+        </div>
+      </div>
+      <div className="tk-lines">
+        <Line k="Position size" v={usd(size, 0)} />
+        <Line k="Entry (live)" v={spot ? usd(spot, 3) : "—"} />
+        <Line k="Liquidation" v={<span className="neg">{liq ? usd(liq, 3) : "—"} <small className="muted">({spot ? (((liq - spot) / spot) * 100).toFixed(1) : "—"}%)</small></span>} />
+        <Line k={`Profit cap (${PERP.maxProfitMult}x collateral)`} v={capPx > 0 ? `SOL ${usd(capPx, 2)}` : "—"} />
+        <Line k={`Fee (${PERP.feeBps / 100}% open)`} v={usd(fee, 2)} />
+        <Line k="Funding now" v={m ? (() => { const r = fundingRates(m); const x = side === SIDE_LONG ? r.long : r.short; return <span className={x > 0 ? "neg" : "pos"}>{x > 0 ? "pay" : "earn"} {usd((size * Math.abs(x)) / 1e6, 3)}/h</span>; })() : "—"} />
+      </div>
+
+      {side === SIDE_LONG ? (
+        <div className={`chute ${withChute ? "on" : ""}`}>
+          <label className="chute-head">
+            <input type="checkbox" checked={chute} onChange={(e) => setChute(e.target.checked)} disabled={!chosen} />
+            <span>
+              <b>Pack a parachute</b>
+              <small className="muted">YES on a crash market, bought in the same transaction</small>
+            </span>
+            {chosen && q != null && <b className="mono">{usdc(premium)}</b>}
+          </label>
+          {chosen && q != null ? (
+            <>
+              <p className="chute-copy">
+                If SOL touches <b className="warn">{usd(chosen.barrier)}</b> (−{chosen.dropBps / 100}%) before your liquidation at <b className="neg">{usd(liq)}</b>, the crash market pays you <b className="pos">{usd(coverUsd)}</b>: your margin and fee back. Market odds: <b>{(touchFairBps(spot, chosen.barrier, chosen.volBps, chosen.expiry - now) / 100).toFixed(1)}%</b>, ends in {countdown(chosen.expiry - now)}.
+              </p>
+              {eligible.length > 1 && (
+                <div className="scale chute-pick">
+                  {eligible.map((s) => (
+                    <button key={s.id.toString()} className={chosen.id === s.id ? "on" : ""} onClick={() => setPickId(s.id)}>
+                      −{s.dropBps / 100}% · {countdown(s.expiry - now)}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </>
+          ) : (
+            <p className="chute-copy muted">At {lev}x your liquidation ({usd(liq)}) comes before every live crash floor. Lower the leverage to pack a parachute.</p>
+          )}
+        </div>
+      ) : (
+        <div className="chute">
+          <p className="chute-copy muted">
+            Shorts gain in a crash. Holding memecoins? A beta-sized short hedges the bag; a <a href="/app/cover" onClick={(e) => link(e, "/app/cover")} className="linkish">parachute</a> does it with no liquidation.
+          </p>
+        </div>
+      )}
+
+      {steps.length > 0 && <Steps steps={steps} />}
+      <button className={`btn btn-lg full ${side === SIDE_SHORT ? "btn-short" : ""}`} disabled={busy || (wallet != null && (collateral < 1 || !spot || !!busyPos || !capOk))} onClick={go}>
+        {!wallet ? "Connect wallet to trade" : busy ? "Working…" : busyPos ? "Close your open position first" : !capOk ? "Pool capacity reached" : `${side === SIDE_LONG ? "Long" : "Short"} ${usd(size, 0)} SOL${withChute ? " + parachute" : ""}`}
+      </button>
+      <p className="fine muted">
+        {wallet ? <>Balance {usdc(bal)} · this trade uses {usd(total, 2)}. </> : null}
+        Fills instantly; with one-click trading on there is no wallet popup. Liquidation at 1% equity. The pool is your counterparty and PnL settles on Solana.
+      </p>
+    </aside>
+  );
+}
+const Line = ({ k, v }: { k: string; v: React.ReactNode }) => (
+  <div className="co-line small">
+    <span className="muted">{k}</span>
+    <span className="mono">{v}</span>
+  </div>
+);
+

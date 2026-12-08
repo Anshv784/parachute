@@ -26,6 +26,14 @@
 </p>
 
 <p align="center">
+  <a href="https://parachute.anshverma.tech"><b>Live app</b></a> ·
+  <a href="https://parachute.anshverma.tech/docs"><b>Docs</b></a> ·
+  <a href="https://dial.to/?action=solana-action:https://parachute.anshverma.tech/api/actions/crash&cluster=devnet"><b>Blink</b></a> ·
+  <a href="https://parachute.anshverma.tech/app/proof/16"><b>A real payout receipt</b></a> ·
+  <a href="https://explorer.solana.com/address/FRkWfzj2fGRPxugAwNvjqsg4miiMXTELqRFCKXTZGfKw?cluster=devnet"><b>Program</b></a>
+</p>
+
+<p align="center">
   <img src="docs/assets/home.jpg" alt="Parachute landing page: memecoins fall fast" width="100%">
 </p>
 
@@ -44,6 +52,32 @@ Memecoins have a measured beta to SOL of **1.1–1.4×**. Most have no perps, no
 | ER validator | `MAS1Dt9qreoRMQ14YQuhg8UTZMMzDdKhmkZMECCzk57` (`devnet-as.magicblock.app`) |
 | Price feeds | MagicBlock Pyth Lazer feed in the ER, cross-checked against Pyth Core's push feed on Solana |
 | Receipts | Every market keeps a sha256 chain of every price it saw. The **Receipts** page shows it, and anyone can check it |
+
+## Try it in 60 seconds
+
+1. Open **[parachute.anshverma.tech/app](https://parachute.anshverma.tech/app)** and pick **Guest wallet**. Nothing to install.
+2. Tap **Get devnet SOL**. A guest wallet gets fee SOL from our faucet and test USDC on its first trade.
+3. Pick a crash line and buy YES. One click opens your account, gets test USDC, deposits it and fills the order in the rollup.
+4. Open **Perps**, go long and tick **Pack a parachute**: the long and its crash cover open in one transaction.
+5. Open **Receipts → #16** to see a market that touched its line: both Pyth feeds agreed, it held for 2 s, and every price is in a public sha256 chain.
+
+A **−0.25% / 20-minute demo market** reopens all the time, so a touch and a payout can happen while you watch.
+
+## Track fit: perps *and* prediction markets, on one book
+
+Parachute is a prediction market first: every crash line is a YES/NO market on "does SOL, BTC or ETH touch this price before expiry". It is also a perp exchange, because the two need each other:
+
+- **The prediction market protects perp traders.** *Pack a parachute* buys YES just above a long's liquidation price, so a crash pays the margin back.
+- **The perp book informs the prediction market.** Every crash line shows how many SOL-PERP longs would liquidate before it.
+- **One pool backs both.** LPs earn premiums, perp fees and funding from a single vault, with crash payouts fully reserved up front.
+
+| What judges usually ask | Where to look |
+|---|---|
+| Does it really run on chain? | Live on devnet: [program](https://explorer.solana.com/address/FRkWfzj2fGRPxugAwNvjqsg4miiMXTELqRFCKXTZGfKw?cluster=devnet), [addresses](https://parachute.anshverma.tech/docs/addresses), [receipts](https://parachute.anshverma.tech/app/proof) |
+| How is a touch decided fairly? | [Inside one tick](#inside-one-tick) · [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
+| Is the pool solvent? | Payouts reserved before YES is sold · [docs/PRICING.md](docs/PRICING.md) |
+| Is it tested? | [Verified on devnet](#verified-on-devnet): e2e scripts, Playwright, Rust unit tests |
+| What's not done yet? | [Limits](#limits-and-whats-next) |
 
 ## Who it's for
 
@@ -233,7 +267,8 @@ app/                     Vite + React: landing (/), product (/app), docs (/docs)
   src/product/           markets, perps, bag cover, portfolio, pool, receipts
   src/landing/           the three.js scroll story
   src/docs/              the in-app docs site
-api/                     Vercel functions: the crash Blink and the devnet faucet
+functions/               Vercel function sources: the crash Blink and the devnet faucet
+api/                     the same functions bundled for Vercel (npm run api)
 scripts/                 deploy, setup, series, perps, keeper, e2e and UI tests
 docs/                    architecture, pricing, operations, README images
 ```
@@ -256,6 +291,13 @@ Guest wallets get test USDC from the built-in faucet. To point at your own RPC o
 | [Architecture](docs/ARCHITECTURE.md) | Accounts, the watcher, touch rules, perps, sessions, Magic Actions, instruction map |
 | [Pricing & risk](docs/PRICING.md) | One-touch pricing, quotes, funding, pool solvency, beta research |
 | [Operations](docs/OPERATIONS.md) | Environment, deploying, opening series, the keeper, tests, troubleshooting |
+
+## Limits and what's next
+
+- **Devnet only, not audited.** USDC is a test mint. Mainnet needs an audit, a Squads multisig on admin keys and real LP capital.
+- **A keeper still runs alongside.** It restarts cranks after a program upgrade, commits ended markets to Solana, backs up the perp liquidation crank and books perp PnL to the pool once a minute. Claims never wait on it: a touch pays out in the rollup as soon as the crank confirms it. Anyone can run it (`scripts/keeper.ts`).
+- **One rollup validator.** Touch detection runs on MagicBlock's devnet validator. On mainnet the same program would run on their mainnet ER.
+- **Next:** more assets (JUP, BONK), user-chosen lines and expiries, and cover sized from a connected wallet on mainnet.
 
 ## License
 

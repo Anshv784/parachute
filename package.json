@@ -9,7 +9,8 @@
     "preview": "vite preview --host",
     "betas": "node scripts/betas.mjs",
     "setup": "tsx scripts/setup.ts",
-    "e2e": "tsx scripts/e2e.ts"
+    "e2e": "tsx scripts/e2e.ts",
+    "api": "node scripts/build-api.mjs"
   },
   "dependencies": {
     "@coral-xyz/anchor": "^0.32.1",

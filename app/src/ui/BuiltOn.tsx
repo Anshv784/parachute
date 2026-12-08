@@ -2,7 +2,7 @@
 const BASE = { name: "Solana", href: "https://solana.com", logo: "/solana.svg", what: "Settlement, the USDC vault and receipts" };
 const POWERED = [
   { name: "MagicBlock", href: "https://www.magicblock.xyz", logo: "/magicblock.png", what: "Ephemeral Rollup: 100 ms price checks, instant trades" },
-  { name: "Pyth", href: "https://www.pyth.network", logo: "/pyth.png", what: "Two oracle feeds that must agree: Pyth Lazer in the rollup, Pyth Core on Solana" },
+  { name: "Pyth ×2", href: "https://www.pyth.network", logo: "/pyth.png", what: "Two oracle feeds that must agree: Pyth Lazer in the rollup, Pyth Core on Solana" },
   { name: "Helius", href: "https://www.helius.dev", logo: "https://www.helius.dev/favicon.svg", what: "Solana RPC" },
 ];
 

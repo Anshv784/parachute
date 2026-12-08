@@ -20,7 +20,7 @@ function devApi(): Plugin {
         r.status = (n: number) => ((res.statusCode = n), r);
         r.json = (o: unknown) => res.end(JSON.stringify(o));
         try {
-          const mod = await server.ssrLoadModule(`/../api/${m[1]}.ts`);
+          const mod = await server.ssrLoadModule(`/../functions/${m[1]}.ts`);
           await mod.default(req, r);
         } catch (e: any) {
           res.statusCode = 500;

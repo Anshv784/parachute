@@ -7,3 +7,5 @@ scripts/.tmp
 video/out
 video/*.mp4
 video/
+.vercel
+.DS_Store

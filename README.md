@@ -17,6 +17,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/Anshv784/parachute/actions/workflows/ci.yml"><img src="https://github.com/Anshv784/parachute/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <img src="https://img.shields.io/badge/MagicBlock-ER%20%C2%B7%20crank%20%C2%B7%20Magic%20Actions-a64dff" alt="MagicBlock">
   <img src="https://img.shields.io/badge/Pyth-Lazer%20%2B%20Core-7142cf" alt="Pyth Lazer + Core">
   <img src="https://img.shields.io/badge/Anchor-1.1-512bd4" alt="Anchor">

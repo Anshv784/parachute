@@ -270,6 +270,7 @@ app/                     Vite + React: landing (/), product (/app), docs (/docs)
   src/docs/              the in-app docs site
 functions/               Vercel function sources: the crash Blink and the devnet faucet
 api/                     the same functions bundled for Vercel (npm run api)
+keeper-worker/           the keeper as a Cloudflare Worker (cron, every minute)
 scripts/                 deploy, setup, series, perps, keeper, e2e and UI tests
 docs/                    architecture, pricing, operations, README images
 ```
@@ -296,7 +297,7 @@ Guest wallets get test USDC from the built-in faucet. To point at your own RPC o
 ## Limits and what's next
 
 - **Devnet only, not audited.** USDC is a test mint. Mainnet needs an audit, a Squads multisig on admin keys and real LP capital.
-- **A keeper still runs alongside.** It restarts cranks after a program upgrade, commits ended markets to Solana, backs up the perp liquidation crank and books perp PnL to the pool once a minute. Claims never wait on it: a touch pays out in the rollup as soon as the crank confirms it. Anyone can run it (`scripts/keeper.ts`).
+- **A keeper still runs alongside.** It restarts cranks after a program upgrade, commits ended markets to Solana, backs up the perp liquidation crank and books perp PnL to the pool once a minute. Claims never wait on it: a touch pays out in the rollup as soon as the crank confirms it. It runs on Cloudflare Workers once a minute ([`keeper-worker/`](keeper-worker/src/index.ts)), and anyone can run the same jobs locally with `scripts/keeper.ts`.
 - **One rollup validator.** Touch detection runs on MagicBlock's devnet validator. On mainnet the same program would run on their mainnet ER.
 - **Next:** more assets (JUP, BONK), user-chosen lines and expiries, and cover sized from a connected wallet on mainnet.
 

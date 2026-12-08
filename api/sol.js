@@ -1,4 +1,4 @@
-import { createRequire as __cr } from 'module'; const require = __cr(import.meta.url);
+import { createRequire as __cr } from 'module'; const require = __cr(import.meta.url); if (process.env.BASE_RPC) process.env.VITE_BASE_RPC = process.env.BASE_RPC;
 var __create = Object.create;
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
